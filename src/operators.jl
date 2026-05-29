@@ -19,6 +19,7 @@ const DEFAULT_MULTIVARIATE_OPERATORS = [
     :sum,
     :row,
     :sum_dims,
+    :transpose,
 ]
 
 const DEFAULT_COMPARISON_OPERATORS = [:<=, :(==), :>=, :<, :>]

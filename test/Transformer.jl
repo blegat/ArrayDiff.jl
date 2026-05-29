@@ -47,16 +47,16 @@ function CausalSelfAttention(d_emb::Int, d_head::Int)
     return CausalSelfAttention(wq, wk, wv)
 end
 
-function (attn::CausalSelfAttention)(x)
-    # x: (seq, d_emb)
+function attention_scores(attn::CausalSelfAttention, x)
     q = x * attn.wq
     k = x * attn.wk
-    v = x * attn.wv
+    return (q * k') / sqrt(size(attn.wq, 2))
+end
 
+function (attn::CausalSelfAttention)(x)
     seq = size(x, 1)
-    d_head = size(attn.wq, 2)
-
-    attn_scores = (q * k') / sqrt(d_head)
+    v = x * attn.wv
+    attn_scores = attention_scores(attn, x)
     # Causal mask
     mask = [i < j ? -Inf : Inf for i in 1:seq, j in 1:seq]
     attn_scores = min.(attn_scores, mask)

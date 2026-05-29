@@ -183,6 +183,9 @@ function _convert_node(
         x, sx = env[node.input[1]]
         return (_bcall(:-, Any[zero(T), x], sx), sx)
 
+    elseif op == "Transpose"
+        return _convert_transpose(node, env)
+
     elseif op == "MatMul"
         return _convert_matmul(node, env)
 
@@ -220,6 +223,27 @@ function _binop_broadcast(op::Symbol, node, env)
     b, sb = env[node.input[2]]
     s = _broadcast_shape(sa, sb)
     return (_bcall(op, Any[a, b], s), s)
+end
+
+function _convert_transpose(node, env)
+    x, sx = env[node.input[1]]
+    if length(sx) > 2
+        return error(
+            "Transpose: tensors with ndim > 2 are not supported (got $sx)",
+        )
+    end
+    # ONNX numbers axes from zero and reverses them by default.
+    axes = 0:(length(sx)-1)
+    attr = _find_attr(node, "perm")
+    perm = attr === nothing ? reverse(axes) : attr.ints
+    if perm == axes
+        return (x, sx)
+    elseif perm != reverse(axes)
+        return error("Transpose: unsupported perm $perm for shape $sx")
+    elseif x isa AbstractMatrix{<:Real}
+        return (permutedims(x), reverse(sx))
+    end
+    return (_call(:transpose, Any[x], reverse(sx)), reverse(sx))
 end
 
 function _convert_matmul(node, env)

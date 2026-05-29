@@ -55,6 +55,14 @@ function _attr_int(name::String, i::Integer)
     return ONNX.AttributeProto(name = name, i = Int64(i), var"#type" = AT.INT)
 end
 
+function _attr_ints(name::String, ints::AbstractVector{<:Integer})
+    return ONNX.AttributeProto(
+        name = name,
+        ints = Int64[Int64(i) for i in ints],
+        var"#type" = AT.INTS,
+    )
+end
+
 function _attr_tensor(name::String, t::ONNX.TensorProto)
     return ONNX.AttributeProto(name = name, t = t, var"#type" = AT.TENSOR)
 end
@@ -780,6 +788,92 @@ function test_float32_sigmoid_and_gemm()
         ) .^ 2,
     )
     @test val ≈ fjulia(xv) rtol = 1.0f-5
+end
+
+function test_transpose_variable_matrix()
+    vars = MOI.VariableIndex.(1:6)
+    input = reshape(vars, 2, 3)
+    v = [0.4, -1.0]
+    init = _make_tensor("v", v)
+    product = _make_node("MatMul", ["xT", "v"], ["y"])
+    xv = [0.3, -0.7, 1.1, 2.0, 0.5, -1.5]
+    fjulia(x) = sum((reshape(x, 2, 3)' * v) .^ 2)
+    for attrs in (ONNX.AttributeProto[], [_attr_ints("perm", [1, 0])])
+        t = _make_node("Transpose", ["x"], ["xT"]; attrs)
+        proto = _build_model([t, product], ["x"], ["y"]; initializers = [init])
+        val, g = _eval_with_gradient(proto, vars, xv; input)
+        @test val ≈ fjulia(xv)
+        @test g ≈ ForwardDiff.gradient(fjulia, xv)
+    end
+    return
+end
+
+# Transpose with perm=[0,1] is a no-op; the result is `x` unchanged.
+function test_transpose_identity_perm()
+    vars = [MOI.VariableIndex(i) for i in 1:6]
+    var_mat = collect(reshape(vars, 2, 3))
+    n1 = _make_node(
+        "Transpose",
+        ["x"],
+        ["y"];
+        attrs = [_attr_ints("perm", [0, 1])],
+    )
+    proto = _build_model([n1], ["x"], ["y"])
+    xv = [0.3, -0.7, 1.1, 2.0, 0.5, -1.5]
+    val, g = _eval_with_gradient(proto, vars, xv; input = var_mat)
+    fjulia(x) = sum(x .^ 2)
+    @test val ≈ fjulia(xv)
+    @test g ≈ ForwardDiff.gradient(fjulia, xv)
+end
+
+# Transpose of a constant initializer: folded at conversion time. Verify the
+# graph still produces the correct value/gradient.
+function test_transpose_constant_initializer()
+    vars = MOI.VariableIndex.(1:2)
+    W = [
+        0.4 -0.1 0.5;
+        1.2 -0.3 0.7
+    ]  # (2, 3)
+    init = _make_tensor("W", W)
+    n1 = _make_node(
+        "Transpose",
+        ["W"],
+        ["Wt"];
+        attrs = [_attr_ints("perm", [1, 0])],
+    )
+    n2 = _make_node("MatMul", ["Wt", "x"], ["y"])  # (3,2) * (2,) = (3,)
+    proto = _build_model([n1, n2], ["x"], ["y"]; initializers = [init])
+    xv = [0.6, -0.4]
+    val, g = _eval_with_gradient(proto, vars, xv)
+    fjulia(x) = sum((W' * x) .^ 2)
+    @test val ≈ fjulia(xv)
+    @test g ≈ ForwardDiff.gradient(fjulia, xv)
+    return
+end
+
+function test_transpose_shapes()
+    node = _make_node("Transpose", ["x"], ["y"])
+    proto = _build_model([node], ["x"], ["y"])
+    for x in (2.0, [1.0, 3.0])
+        @test ArrayDiff.from_onnx(proto; inputs = Dict("x" => x)) == x
+    end
+    x = ArrayDiff.ArrayNonlinearFunction{3}(:+, Any[], (2, 2, 2), false)
+    @test_throws ErrorException ArrayDiff.from_onnx(
+        proto;
+        inputs = Dict("x" => x),
+    )
+    bad = _make_node(
+        "Transpose",
+        ["x"],
+        ["y"];
+        attrs = [_attr_ints("perm", [0, 0])],
+    )
+    proto = _build_model([bad], ["x"], ["y"])
+    @test_throws ErrorException ArrayDiff.from_onnx(
+        proto;
+        inputs = Dict("x" => ones(2, 2)),
+    )
+    return
 end
 
 # Multi-output graph: result is keyed by output name.

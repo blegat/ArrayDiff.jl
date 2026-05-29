@@ -5,6 +5,7 @@ using Test
 using JuMP
 using ArrayDiff
 import ChainRulesCore
+import ForwardDiff
 import GenOpt
 import LinearAlgebra
 import MathOptInterface as MOI
@@ -607,6 +608,111 @@ function test_sum_dims_along_cols()
     sd_off = sizes.size_offset[2]
     @test sizes.size[sd_off+1] == 1
     @test sizes.size[sd_off+2] == cols
+    return
+end
+
+function test_transpose_matrix()
+    rows, cols = 3, 2
+    model = Model()
+    @variable(model, W[1:rows, 1:cols], container = ArrayDiff.ArrayOfVariables)
+    expr = transpose(W)
+    @test expr isa ArrayDiff.MatrixExpr
+    @test expr.head == :transpose
+    @test size(expr) == (cols, rows)
+    @test expr.broadcasted == false
+    x = Float64.(collect(1:(rows*cols)))
+    W_val = reshape(x, rows, cols)
+    # f(W) = ‖Wᵀ‖_F = ‖W‖_F; gradient is W ./ ‖W‖_F in column-major order.
+    sizes, val, g = _eval(model, LinearAlgebra.norm(expr), x)
+    @test val ≈ LinearAlgebra.norm(W_val)
+    @test g ≈ x ./ LinearAlgebra.norm(W_val)
+    # Tape: norm (k=1, scalar) → transpose (k=2, (cols, rows)).
+    @test sizes.ndims[1] == 0
+    @test sizes.ndims[2] == 2
+    t_off = sizes.size_offset[2]
+    @test sizes.size[t_off+1] == cols
+    @test sizes.size[t_off+2] == rows
+    return
+end
+
+function test_transpose_matrix_inner_product()
+    # f(W) = sum(Wᵀ .* C) where C is a constant of shape (cols, rows).
+    # ∂f/∂W[i,j] = C[j,i].
+    rows, cols = 2, 3
+    model = Model()
+    @variable(model, W[1:rows, 1:cols], container = ArrayDiff.ArrayOfVariables)
+    C = reshape(Float64.(collect(1:(rows*cols))) .+ 0.5, cols, rows)
+    expr = sum(transpose(W) .* C)
+    x = Float64.(collect(1:(rows*cols)))
+    W_val = reshape(x, rows, cols)
+    _, val, g = _eval(model, expr, x)
+    @test val ≈ sum(transpose(W_val) .* C)
+    # Gradient column-major: g[(j-1)*rows + i] = C[j, i].
+    expected = vec([C[j, i] for i in 1:rows, j in 1:cols])
+    @test g ≈ expected
+    return
+end
+
+function test_transpose_vector()
+    n = 4
+    model = Model()
+    @variable(model, x[1:n], container = ArrayDiff.ArrayOfVariables)
+    expr = transpose(x)
+    @test expr isa ArrayDiff.MatrixExpr
+    @test expr.head == :transpose
+    @test size(expr) == (1, n)
+    xv = Float64.(collect(1:n))
+    # f(x) = ‖xᵀ‖ = ‖x‖; ∂f/∂x[i] = x[i] / ‖x‖.
+    _, val, g = _eval(model, LinearAlgebra.norm(expr), xv)
+    @test val ≈ LinearAlgebra.norm(xv)
+    @test g ≈ xv ./ LinearAlgebra.norm(xv)
+    return
+end
+
+function test_transformer_attention_score_products()
+    model = Model()
+    @variable(model, X[1:3, 1:2], container = ArrayDiff.ArrayOfVariables)
+    attn = CausalSelfAttention(
+        [1.0 0.5; -1.0 2.0],
+        [0.0 1.0; 1.5 -1.0],
+        zeros(2, 2),
+    )
+    ad = ArrayDiff.Model()
+    ArrayDiff.set_residual!(ad, moi_function(attention_scores(attn, X)))
+    ev = ArrayDiff.Evaluator(ad, ArrayDiff.Mode(), index.(all_variables(model)))
+    MOI.initialize(ev, [:JacVec])
+    scores = x -> vec(attention_scores(attn, reshape(x, size(X))))
+    x = collect(1.0:6.0)
+    v, w = sin.(x), cos.(1:9)
+    J = ForwardDiff.jacobian(scores, x)
+    @test ArrayDiff.eval_residual!(ev, zeros(9), x) ≈ scores(x)
+    @test ArrayDiff.eval_residual_jprod!(ev, zeros(9), x, v) ≈ J * v
+    @test ArrayDiff.eval_residual_jtprod!(ev, zeros(6), x, w) ≈ J' * w
+    return
+end
+
+function test_transpose_constant_residual()
+    A = [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    ad = ArrayDiff.Model()
+    expr =
+        ArrayDiff.ArrayNonlinearFunction{2}(:transpose, Any[A], (2, 3), false)
+    ArrayDiff.set_residual!(ad, expr)
+    ev = ArrayDiff.Evaluator(ad, ArrayDiff.Mode(), [MOI.VariableIndex(1)])
+    MOI.initialize(ev, [:JacVec])
+    @test ArrayDiff.eval_residual!(ev, zeros(6), [1.0]) == vec(A')
+    @test iszero(ArrayDiff.eval_residual_jprod!(ev, ones(6), [1.0], [1.0]))
+    @test iszero(ArrayDiff.eval_residual_jtprod!(ev, ones(1), [1.0], ones(6)))
+    return
+end
+
+function test_transpose_adjoint_alias()
+    rows, cols = 2, 3
+    model = Model()
+    @variable(model, W[1:rows, 1:cols], container = ArrayDiff.ArrayOfVariables)
+    expr = adjoint(W)
+    @test expr isa ArrayDiff.MatrixExpr
+    @test expr.head == :transpose
+    @test size(expr) == (cols, rows)
     return
 end
 
