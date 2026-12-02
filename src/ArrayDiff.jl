@@ -28,6 +28,10 @@ another precision or keep the tape on a GPU.
 
 The optional `coloring_algorithm` defaults to SMC's greedy coloring with
 substitution decompression.
+
+Select this mode explicitly with the `MOI.AutomaticDifferentiationBackend()`
+attribute. With JuMP's `direct_model`, set the attribute before adding any
+model data.
 """
 struct Mode{S<:AbstractVector{<:Real},C<:SMC.GreedyColoringAlgorithm} <:
        MOI.Nonlinear.AbstractAutomaticDifferentiation
