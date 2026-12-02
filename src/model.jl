@@ -1,6 +1,18 @@
 # Largely inspired by MathOptInterface/src/Nonlinear/model.jl
 # Most functions have been copy-pasted and slightly modified to adapt to small changes in OperatorRegistry and Model.
 
+function MOI.empty!(model::Model)
+    model.objective = nothing
+    model.residual = nothing
+    empty!(model.expressions)
+    empty!(model.constraints)
+    empty!(model.parameters)
+    model.operators = OperatorRegistry()
+    model.objective_sense = MOI.FEASIBILITY_SENSE
+    model.last_constraint_index = 0
+    return
+end
+
 function set_objective(model::Model, obj)
     model.objective = parse_expression(model, obj)
     if model.objective_sense == MOI.FEASIBILITY_SENSE
