@@ -52,14 +52,6 @@ function test_neural_lbfgs()
     return _test_neural_nlpmodels_jump(JSOSolvers.LBFGSSolver)
 end
 
-function test_neural_trunkls()
-    return _test_neural_nlpmodels_jump(JSOSolvers.TrunkSolverNLS)
-end
-
-function test_neural_tronls()
-    return _test_neural_nlpmodels_jump(JSOSolvers.TronSolverNLS)
-end
-
 function test_arraydiff_backend()
     model = Model(NLPModelsJuMP.Optimizer)
     set_attribute(model, "solver", JSOSolvers.LBFGSSolver)

@@ -7,6 +7,19 @@
 _no_hessian(op::_UnivariateOperator) = op.f′′ === nothing
 _no_hessian(op::MOI.Nonlinear._MultivariateOperator) = op.∇²f === nothing
 
+function _has_array_nodes(expr::Expression)
+    if !isempty(expr.block_shapes)
+        return true
+    end
+    return any(expr.nodes) do node
+        return node.type in (
+            NODE_CALL_UNIVARIATE_BROADCASTED,
+            NODE_CALL_MULTIVARIATE_BROADCASTED,
+            NODE_CALL_REDUCE,
+        )
+    end
+end
+
 function MOI.features_available(d::NLPEvaluator)
     # Check if we are missing any hessians for user-defined operators, in which
     # case we need to disable :Hess and :HessVec.
@@ -14,6 +27,14 @@ function MOI.features_available(d::NLPEvaluator)
         any(_no_hessian, d.data.operators.registered_univariate_operators) ||
         any(_no_hessian, d.data.operators.registered_multivariate_operators)
     if d.disable_2ndorder
+        return [:Grad, :Jac, :JacVec]
+    end
+    model = d.data
+    # Array nodes are supported by the first-order evaluator.
+    if (model.objective !== nothing && _has_array_nodes(model.objective)) ||
+       (model.residual !== nothing && _has_array_nodes(model.residual)) ||
+       any(_has_array_nodes, model.expressions) ||
+       any(c -> _has_array_nodes(c.expression), values(model.constraints))
         return [:Grad, :Jac, :JacVec]
     end
     return [:Grad, :Jac, :JacVec, :Hess, :HessVec]

@@ -263,6 +263,12 @@ function test_parse_moi()
     ad_model = ArrayDiff.Model()
     ArrayDiff.set_objective(ad_model, snf)
     @test ad_model.objective !== nothing
+    variables = [JuMP.index(W[i]) for i in 1:length(W)]
+    evaluator = ArrayDiff.Evaluator(ad_model, ArrayDiff.Mode(), variables)
+    features = MOI.features_available(evaluator)
+    @test :Grad in features
+    @test !(:Hess in features)
+    @test !(:HessVec in features)
     loss = sum(diff .^ 2)
     snf = JuMP.moi_function(loss)
     @test snf isa MOI.ScalarNonlinearFunction
