@@ -194,8 +194,13 @@ function MOI.Utilities.rows(
         <:MOI.AbstractScalarSet,
     },
 )
-    row = findfirst(==(ConstraintIndex(ci.value)), keys(model.constraints))
-    return something(row)
+    index = ConstraintIndex(ci.value)
+    for (row, key) in enumerate(keys(model.constraints))
+        if key == index
+            return row
+        end
+    end
+    return throw(MOI.InvalidIndex(ci))
 end
 function MOI.Utilities.constraint_bounds(model::Model{T}) where {T}
     lower = T[]

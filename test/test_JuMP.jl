@@ -91,6 +91,42 @@ function runtests()
     return
 end
 
+function test_array_objective_ownership()
+    owner = Model()
+    @variable(owner, W[1:2, 1:2], container = ArrayDiff.ArrayOfVariables)
+    other = Model()
+    @test_throws JuMP.VariableNotOwned @objective(other, Min, sum(W .^ 2))
+    return
+end
+
+function test_map_indices_nested_array_objective()
+    model = Model()
+    @variable(model, W[1:2, 1:2], container = ArrayDiff.ArrayOfVariables)
+    @variable(model, x)
+    data = [1.0 2.0; 3.0 4.0]
+    f = JuMP.moi_function(x + sum((W * data) .^ 2))
+    index_map = MOI.Utilities.IndexMap()
+    for i in 1:length(W)
+        w = index(W[i])
+        index_map[w] = w
+    end
+    mapped_x = MOI.VariableIndex(index(x).value + 1)
+    index_map[index(x)] = mapped_x
+
+    mapped = MOI.Utilities.map_indices(index_map, f)
+    @test mapped.args[1] == mapped_x
+    squared = only(mapped.args[2].args)
+    @test squared.head == :^
+    @test squared.broadcasted
+    @test squared.args[2] == 2
+    product = squared.args[1]
+    @test product.head == :*
+    @test product.size == size(W)
+    @test product.args[1] == JuMP.moi_function(W)
+    @test product.args[2] === data
+    return
+end
+
 function test_neural()
     n = 2
     X = rand(n, n)

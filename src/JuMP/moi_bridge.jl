@@ -28,7 +28,7 @@ function JuMP.check_belongs_to_model(
     model::JuMP.AbstractModel,
 )
     if x.model !== model && !isempty(x)
-        JuMP.check_belongs_to_model(first(x), model)
+        JuMP.check_belongs_to_model(x[1], model)
     end
     return
 end
