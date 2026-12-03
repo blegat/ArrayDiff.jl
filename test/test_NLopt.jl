@@ -24,6 +24,11 @@ function _test_neural_nlopt(with_norm::Bool)
     X = [1.0 0.5; 0.3 0.8]
     target = [0.5 0.2; 0.1 0.7]
     model = direct_model(NLopt.Optimizer())
+    set_attribute(
+        model,
+        MOI.AutomaticDifferentiationBackend(),
+        ArrayDiff.Mode(),
+    )
     set_attribute(model, "algorithm", :LD_LBFGS)
     @variable(model, W1[1:n, 1:n], container = ArrayDiff.ArrayOfVariables)
     @variable(model, W2[1:n, 1:n], container = ArrayDiff.ArrayOfVariables)

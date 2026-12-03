@@ -1,5 +1,4 @@
-# Conversion from JuMP array types to MOI ArrayNonlinearFunction
-# and set_objective_function that sets AutomaticDifferentiationBackend.
+# Conversion from JuMP array types to MOI ArrayNonlinearFunction.
 
 # ── moi_function: JuMP → MOI ─────────────────────────────────────────────────
 
@@ -14,35 +13,22 @@ end
 
 JuMP.moi_function(x::Array{<:Real}) = x
 
-# ── Detect whether a JuMP expression contains array args ─────────────────────
-
-_has_array_args(::Any) = false
-_has_array_args(::AbstractJuMPArray) = true
-
-function _has_array_args(x::JuMP.GenericNonlinearExpr)
-    return any(_has_array_args, x.args)
+function JuMP.check_belongs_to_model(
+    x::GenericArrayExpr,
+    model::JuMP.AbstractModel,
+)
+    for arg in x.args
+        JuMP.check_belongs_to_model(arg, model)
+    end
+    return
 end
 
-# ── set_objective_function for nonlinear expressions with array args ─────────
-# When the expression contains array subexpressions, we set
-# AutomaticDifferentiationBackend to ArrayDiff.Mode() so the solver
-# creates an ArrayDiff.Model (via nonlinear_model) for parsing.
-
-function JuMP.set_objective_function(
-    model::JuMP.GenericModel{T},
-    func::JuMP.GenericNonlinearExpr{JuMP.GenericVariableRef{T}},
-) where {T<:Real}
-    if _has_array_args(func)
-        MOI.set(
-            JuMP.backend(model),
-            MOI.AutomaticDifferentiationBackend(),
-            Mode(),
-        )
+function JuMP.check_belongs_to_model(
+    x::ArrayOfVariables,
+    model::JuMP.AbstractModel,
+)
+    if x.model !== model && !isempty(x)
+        JuMP.check_belongs_to_model(x[1], model)
     end
-    # Standard JuMP flow: convert to MOI and set on backend
-    f = JuMP.moi_function(func)
-    attr = MOI.ObjectiveFunction{typeof(f)}()
-    MOI.set(JuMP.backend(model), attr, f)
-    model.is_model_dirty = true
     return
 end
