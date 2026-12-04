@@ -311,6 +311,18 @@ function _eval(
     return sizes, val, g, evaluator
 end
 
+function test_scalar_and_broadcasted_sin()
+    model = Model()
+    @variable(model, x)
+    @variable(model, Y[1:2, 1:2], container = ArrayDiff.ArrayOfVariables)
+    point = [0.1, 0.2, 0.3, 0.4, 0.5]
+    loss = sin(x) + sum(sin.(Y))
+    _, value, gradient, _ = _eval(model, loss, point; x_grad = point)
+    @test value ≈ sum(sin, point)
+    @test gradient ≈ cos.(point)
+    return
+end
+
 function _test_neural(
     with_norm::Bool,
     broadcast::Bool,

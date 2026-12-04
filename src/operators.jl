@@ -184,10 +184,10 @@ struct OperatorRegistry
     end
 end
 
-# Put the call inside each branch so Julia specializes the rule on the
-# concrete function, even though the operator ID is only known at run time.
+# Inline the callback into each branch so the rule sees the concrete function
+# even when the callback only forwards it.
 function _operator_switch(operators)
-    calls = [:(return apply($op)) for op in operators]
+    calls = [:(return @inline apply($op)) for op in operators]
     return Nonlinear._create_binary_switch(eachindex(calls), calls)
 end
 

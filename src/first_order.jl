@@ -8,7 +8,8 @@
 # its reverse rule. Unary calls pass the child node ID. Multivariate calls
 # pass a view of the child IDs in argument order.
 
-function _forward!(op, f, k, child::Int)
+# Specialize on the forwarded function so Julia can infer the derivative tuple.
+function _forward!(op::F, f, k, child::Int) where {F}
     x = @s f.forward_storage[child]
     y, dy, _ = value_deriv_and_second(op, x)
     @s f.forward_storage[k] = y
@@ -25,7 +26,13 @@ function _forward!(op::Union{typeof(+),typeof(-)}, f, k, child::Int)
     return
 end
 
-function _forward!(::typeof(Base.broadcasted), op, f, k, child::Int)
+function _forward!(
+    ::typeof(Base.broadcasted),
+    op::F,
+    f,
+    k,
+    child::Int,
+) where {F}
     for j in _eachindex(f.sizes, k)
         x = @j f.forward_storage[child]
         y, dy, _ = value_deriv_and_second(op, x)
