@@ -1439,6 +1439,26 @@ function test_hessian_reinterpret_unsafe()
     return
 end
 
+function test_gradient_atan_with_tied_extrema()
+    model = ArrayDiff.Model()
+    x, y = vars = MOI.VariableIndex.(1:2)
+    ArrayDiff.set_objective(model, :(atan(min($x, $y), max($y, $x))))
+    evaluator = ArrayDiff.Evaluator(model, ArrayDiff.Mode(), vars)
+    MOI.initialize(evaluator, [:Grad])
+    g = zeros(2)
+    for (point, expected) in [
+        ([1.0, 2.0], [0.4, -0.2]),
+        ([2.0, 1.0], [-0.2, 0.4]),
+        ([1.0, 1.0], [0.5, -0.5]),
+    ]
+        @test MOI.eval_objective(evaluator, point) ==
+              atan(minimum(point), maximum(point))
+        MOI.eval_objective_gradient(evaluator, g, point)
+        @test g ≈ expected
+    end
+    return
+end
+
 function test_hessian_min()
     x, y = MOI.VariableIndex.(1:2)
     model = ArrayDiff.Model()
