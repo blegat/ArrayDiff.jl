@@ -21,6 +21,8 @@ const DEFAULT_MULTIVARIATE_OPERATORS = [
     :sum_dims,
 ]
 
+const DEFAULT_COMPARISON_OPERATORS = [:<=, :(==), :>=, :<, :>]
+
 function _validate_register_assumptions(
     f::Function,
     name::Symbol,
@@ -153,7 +155,7 @@ struct OperatorRegistry
         univariate_operators = copy(MOI.Nonlinear.DEFAULT_UNIVARIATE_OPERATORS)
         multivariate_operators = copy(DEFAULT_MULTIVARIATE_OPERATORS)
         logic_operators = [:&&, :||]
-        comparison_operators = [:<=, :(==), :>=, :<, :>]
+        comparison_operators = copy(DEFAULT_COMPARISON_OPERATORS)
         return new(
             # NODE_CALL_UNIVARIATE
             univariate_operators,
@@ -182,92 +184,26 @@ struct OperatorRegistry
     end
 end
 
-function eval_logic_function(
-    ::OperatorRegistry,
-    op::Symbol,
-    lhs::T,
-    rhs::T,
-)::Bool where {T}
-    if op == :&&
-        return lhs && rhs
-    else
-        @assert op == :||
-        return lhs || rhs
-    end
+# Inline the callback into each branch so the rule sees the concrete function
+# even when the callback only forwards it.
+function _operator_switch(operators)
+    calls = [:(return @inline apply($op)) for op in operators]
+    return Nonlinear._create_binary_switch(eachindex(calls), calls)
 end
 
-function _generate_eval_univariate()
-    exprs = map(Nonlinear.DEFAULT_UNIVARIATE_OPERATORS) do op
-        return :(
-            return (
-                value_deriv_and_second($op, x)[1],
-                value_deriv_and_second($op, x)[2],
-            )
-        )
-    end
-    return Nonlinear._create_binary_switch(1:length(exprs), exprs)
-end
-
-@eval @inline function _eval_univariate(id, x::T) where {T}
-    $(_generate_eval_univariate())
+@eval function _dispatch_univariate(apply::F, id) where {F}
+    $(_operator_switch(Nonlinear.DEFAULT_UNIVARIATE_OPERATORS))
     return error("Invalid id for univariate operator: $id")
 end
 
-function _generate_eval_univariate_2nd_deriv()
-    exprs = map(
-        arg -> :(return value_deriv_and_second($(arg), x)[3]),
-        Nonlinear.DEFAULT_UNIVARIATE_OPERATORS,
-    )
-    return Nonlinear._create_binary_switch(1:length(exprs), exprs)
+@eval function _dispatch_multivariate(apply::F, id) where {F}
+    $(_operator_switch(_default_op_function.(DEFAULT_MULTIVARIATE_OPERATORS)))
+    return error("Invalid id for multivariate operator: $id")
 end
 
-@eval @inline function _eval_univariate_2nd_deriv(id, x::T) where {T}
-    $(_generate_eval_univariate_2nd_deriv())
-    return error("Invalid id for univariate operator: $id")
-end
-
-function eval_multivariate_function(
-    registry::OperatorRegistry,
-    op::Symbol,
-    x::AbstractVector{T},
-) where {T}
-    if op == :+
-        return sum(x; init = zero(T))
-    elseif op == :-
-        @assert length(x) == 2
-        return x[1] - x[2]
-    elseif op == :*
-        return prod(x; init = one(T))
-    elseif op == :^
-        @assert length(x) == 2
-        # Use _nan_pow here to avoid throwing an error in common situations like
-        # (-1.0)^1.5.
-        return _nan_pow(x[1], x[2])
-    elseif op == :/
-        @assert length(x) == 2
-        return x[1] / x[2]
-    elseif op == :ifelse
-        @assert length(x) == 3
-        return ifelse(Bool(x[1]), x[2], x[3])
-    elseif op == :atan
-        @assert length(x) == 2
-        return atan(x[1], x[2])
-    elseif op == :min
-        return minimum(x)
-    elseif op == :max
-        return maximum(x)
-    elseif op == :vect
-        return x
-    elseif op == :sum
-        return sum(x; init = zero(T))
-    end
-    id = registry.multivariate_operator_to_id[op]
-    offset = id - registry.multivariate_user_operator_start
-    operator = registry.registered_multivariate_operators[offset]
-    @assert length(x) == operator.N
-    ret = operator.f(x)
-    MOI.Nonlinear.check_return_type(T, ret)
-    return ret::T
+@eval function _dispatch_comparison(apply::F, id) where {F}
+    $(_operator_switch(DEFAULT_COMPARISON_OPERATORS))
+    return error("Invalid id for comparison operator: $id")
 end
 
 function eval_multivariate_hessian(
@@ -378,114 +314,4 @@ function eval_univariate_function_and_gradient(
     ret_f = eval_univariate_function(operator, x)
     ret_f′ = eval_univariate_gradient(operator, x)
     return ret_f, ret_f′
-end
-
-function eval_univariate_function_and_gradient(
-    registry::OperatorRegistry,
-    id::Integer,
-    x::T,
-) where {T}
-    if id <= registry.univariate_user_operator_start
-        return _eval_univariate(id, x)::Tuple{T,T}
-    end
-    offset = id - registry.univariate_user_operator_start
-    operator = registry.registered_univariate_operators[offset]
-    return eval_univariate_function_and_gradient(operator, x)
-end
-
-function eval_multivariate_gradient(
-    registry::OperatorRegistry,
-    op::Symbol,
-    g::AbstractVector{T},
-    x::AbstractVector{T},
-) where {T}
-    @assert length(g) == length(x)
-    if op == :+
-        fill!(g, one(T))
-    elseif op == :-
-        g[1] = one(T)
-        g[2] = -one(T)
-    elseif op == :*
-        # Special case performance optimizations for common cases.
-        if length(x) == 1
-            g[1] = one(T)
-        elseif length(x) == 2
-            g[1] = x[2]
-            g[2] = x[1]
-        else
-            total = prod(x)
-            if iszero(total)
-                for i in eachindex(x)
-                    g[i] = prod(x[j] for j in eachindex(x) if i != j)
-                end
-            else
-                for i in eachindex(x)
-                    g[i] = total / x[i]
-                end
-            end
-        end
-    elseif op == :^
-        @assert length(x) == 2
-        if x[2] == one(T)
-            g[1] = one(T)
-        elseif x[2] == T(2)
-            g[1] = T(2) * x[1]
-        else
-            g[1] = x[2] * _nan_pow(x[1], x[2] - one(T))
-        end
-        if x[1] > zero(T)
-            g[2] = _nan_pow(x[1], x[2]) * log(x[1])
-        else
-            g[2] = T(NaN)
-        end
-    elseif op == :/
-        @assert length(x) == 2
-        g[1] = one(T) / x[2]
-        g[2] = -x[1] / x[2]^2
-    elseif op == :ifelse
-        @assert length(x) == 3
-        g[1] = zero(T)  # It doesn't matter what this is.
-        g[2] = x[1] == one(T)
-        g[3] = x[1] == zero(T)
-    elseif op == :atan
-        @assert length(x) == 2
-        base = x[1]^2 + x[2]^2
-        g[1] = x[2] / base
-        g[2] = -x[1] / base
-    elseif op == :min
-        fill!(g, zero(T))
-        _, i = findmin(x)
-        g[i] = one(T)
-    elseif op == :max
-        fill!(g, zero(T))
-        _, i = findmax(x)
-        g[i] = one(T)
-    else
-        id = registry.multivariate_operator_to_id[op]
-        offset = id - registry.multivariate_user_operator_start
-        operator = registry.registered_multivariate_operators[offset]
-        @assert length(x) == operator.N
-        operator.∇f(g, x)
-    end
-    return
-end
-
-function eval_comparison_function(
-    ::OperatorRegistry,
-    op::Symbol,
-    lhs::T,
-    rhs::T,
-)::Bool where {T}
-    if op == :<=
-        return lhs <= rhs
-    elseif op == :>=
-        return lhs >= rhs
-    elseif op == :(==)
-        return lhs == rhs
-    elseif op == :<
-        return lhs < rhs
-    else
-        @assert op == :>
-        return lhs > rhs
-    end
 end

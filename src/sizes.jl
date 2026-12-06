@@ -348,9 +348,8 @@ The default implementation constructs dummy arguments with `zeros(sz)`
 `typeof` to avoid the allocation, to support operators that error on zero
 inputs, or to compute the output shape symbolically.
 
-For tape-internal use, built-in operator symbols dispatch via
-`infer_sizes(::Val{op}, shapes...)`, and broadcasted variants dispatch via
-`infer_sizes(::Broadcasted{op}, shapes...)`.
+The tape uses the same Julia function for shape inference and evaluation.
+Broadcasted calls use `infer_sizes(Base.broadcasted, op, shapes...)`.
 
 ## Example
 
@@ -487,10 +486,10 @@ function infer_sizes(::typeof(Base.broadcasted), ::typeof(^), base, exp)
     return base
 end
 
-# `:row` is an MOI tape primitive (one row of a matrix literal) without a
-# corresponding Julia function. Define an empty function so `infer_sizes` can
-# still dispatch on `typeof(_row_op)` — `_row_op` is never actually called.
+# These tape primitives represent a matrix literal row and sum(x; dims).
+# Their positional argument lists differ from ordinary Julia calls.
 function _row_op end
+function _sum_dims_op end
 
 function infer_sizes(::typeof(_row_op), shapes...)
     @assert all(isempty, shapes) "`row` expects scalar children"
@@ -498,11 +497,10 @@ function infer_sizes(::typeof(_row_op), shapes...)
 end
 
 # Map a built-in operator symbol to its Julia function so `infer_sizes` can
-# dispatch on `typeof(fn)`. Returns `nothing` for `:sum_dims`, whose shape
-# depends on the constant dims vector and is handled inline by `_infer_sizes`.
+# dispatch on the same function as the first-order evaluator.
 function _default_op_function(sym::Symbol)
     if sym === :sum_dims
-        return nothing
+        return _sum_dims_op
     end
     if sym === :row
         return _row_op
@@ -538,17 +536,14 @@ function _sum_dims_shape(
 end
 
 # Resolve a multivariate tape node's operator to the Julia `Function` whose
-# `infer_sizes` method computes its output shape. Returns the bare op symbol
-# (`:sum_dims`) when the shape rule needs out-of-band data and is handled
-# inline by `_infer_sizes`, or `nothing` for unrecognised operators.
+# `infer_sizes` method computes its output shape.
 # Type-unstable on purpose — called only at setup time.
 function _shape_op(node::Node, operators)
     @assert node.type == NODE_CALL_MULTIVARIATE ||
             node.type == NODE_CALL_MULTIVARIATE_BROADCASTED
     if node.index in eachindex(DEFAULT_MULTIVARIATE_OPERATORS)
         sym = DEFAULT_MULTIVARIATE_OPERATORS[node.index]
-        func = _default_op_function(sym)
-        return func === nothing ? sym : func
+        return _default_op_function(sym)
     end
     if operators !== nothing &&
        node.index in eachindex(operators.multivariate_operators)
@@ -592,7 +587,7 @@ function _infer_sizes(
             if op === nothing
                 continue  # TODO user-defined operators
             end
-            if op === :sum_dims
+            if op === _sum_dims_op
                 out_sz = _sum_dims_shape(
                     sizes,
                     nodes,

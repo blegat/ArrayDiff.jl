@@ -624,6 +624,35 @@ function test_objective_broadcasted_product()
     return
 end
 
+function test_matrix_product_with_broadcast_weights()
+    model = ArrayDiff.Model()
+    vars = MOI.VariableIndex.(1:6)
+    a, b, c, d, u, v = vars
+    A = :([$a $b; $c $d])
+    ArrayDiff.set_objective(model, :(sum(($A * $A) .* [$u, $v])))
+    evaluator = ArrayDiff.Evaluator(model, ArrayDiff.Mode(), vars)
+    MOI.initialize(evaluator, [:Grad])
+    g = zeros(6)
+    for x in (Float64[1, 2, 3, 4, 5, 6], Float64[2, -1, 4, 3, 1, -2])
+        M = [x[1] x[2]; x[3] x[4]]
+        weights = x[5:6]
+        product = M * M
+        seed = repeat(weights, 1, 2)
+        dM = seed * M' + M' * seed
+        @test MOI.eval_objective(evaluator, x) == sum(product .* weights)
+        MOI.eval_objective_gradient(evaluator, g, x)
+        @test g == [
+            dM[1, 1],
+            dM[1, 2],
+            dM[2, 1],
+            dM[2, 2],
+            sum(product[1, :]),
+            sum(product[2, :]),
+        ]
+    end
+    return
+end
+
 function test_objective_broadcasted_matrix_product()
     model = ArrayDiff.Model()
     x1 = MOI.VariableIndex(1)

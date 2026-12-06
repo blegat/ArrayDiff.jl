@@ -166,7 +166,9 @@ function eval_univariate_hessian(
     x::T,
 ) where {T}
     if id <= registry.univariate_user_operator_start
-        ret = _eval_univariate_2nd_deriv(id, x)
+        ret = _dispatch_univariate(id) do op
+            return value_deriv_and_second(op, x)[3]
+        end
         if ret === nothing
             op = registry.univariate_operators[id]
             error("Hessian is not defined for operator $op")
