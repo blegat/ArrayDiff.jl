@@ -11,6 +11,14 @@ function JuMP.moi_function(x::GenericArrayExpr{V,N}) where {V,N}
     return ArrayNonlinearFunction{N}(x.head, args, x.size, x.broadcasted)
 end
 
+function JuMP.moi_function(
+    model::JuMP.GenericModel,
+    x::GenericArrayExpr{V,1},
+) where {V}
+    JuMP.check_belongs_to_model(x, model)
+    return JuMP.moi_function(x)
+end
+
 JuMP.moi_function(x::Array{<:Real}) = x
 
 function JuMP.check_belongs_to_model(

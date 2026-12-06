@@ -65,6 +65,15 @@ function _parse_moi_stack!(
     parent_index::Int,
 )
     op = x.head
+    if startswith(string(op), ".")
+        call = ArrayNonlinearFunction{0}(
+            Symbol(string(op)[2:end]),
+            x.args,
+            (),
+            true,
+        )
+        return _parse_moi_stack!(stack, data, expr, call, parent_index)
+    end
     nargs = length(x.args)
     if nargs == 1
         id = get(data.operators.univariate_operator_to_id, op, nothing)

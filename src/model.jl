@@ -67,43 +67,44 @@ function register_operator(
     nargs::Int,
     f::Function...,
 )
-    if nargs == 1
-        if haskey(registry.univariate_operator_to_id, op)
-            error("Operator $op is already registered.")
-        elseif haskey(registry.multivariate_operator_to_id, op)
-            error("Operator $op is already registered.")
+    return _register_operator(registry, op, nargs) do
+        if nargs == 1
+            return _UnivariateOperator(op, f...)
         end
-        operator = _UnivariateOperator(op, f...)
-        push!(registry.univariate_operators, op)
-        push!(registry.registered_univariate_operators, operator)
-        registry.univariate_operator_to_id[op] =
-            length(registry.univariate_operators)
-    else
-        if haskey(registry.multivariate_operator_to_id, op)
-            error("Operator $op is already registered.")
-        elseif haskey(registry.univariate_operator_to_id, op)
-            error("Operator $op is already registered.")
-        end
-        operator = Nonlinear._MultivariateOperator{nargs}(op, f...)
-        push!(registry.multivariate_operators, op)
-        push!(registry.registered_multivariate_operators, operator)
-        registry.multivariate_operator_to_id[op] =
-            length(registry.multivariate_operators)
+        return Nonlinear._MultivariateOperator{nargs}(op, f...)
     end
+end
+
+function _register_operator(make_operator, registry, name, arity)
+    if arity < 1
+        throw(ArgumentError("Operator $name must have positive arity."))
+    end
+    if haskey(registry.univariate_operator_to_id, name) ||
+       haskey(registry.multivariate_operator_to_id, name)
+        error("Operator $name is already registered.")
+    end
+    if arity == 1
+        names = registry.univariate_operators
+        ids = registry.univariate_operator_to_id
+        operators = registry.registered_univariate_operators
+    else
+        names = registry.multivariate_operators
+        ids = registry.multivariate_operator_to_id
+        operators = registry.registered_multivariate_operators
+    end
+    push!(operators, make_operator())
+    push!(names, name)
+    ids[name] = length(names)
     return
 end
 
 """
-    register_chainrules_operator(model::OperatorRegistry, op::Symbol, f; arity::Int)
+    register_chainrules_operator(registry::OperatorRegistry, op, f; arity)
 
-Register a user-defined array operator named `op` whose value is computed by
-calling `f` and whose reverse-mode derivative is obtained through
-`ChainRulesCore.rrule(f, args...)`.
-
-`arity` is the number of arguments `f` takes. When `arity == 1`, the operator
-is added to the univariate registry so it can be used in broadcasted form
-(e.g. `relu.(x)`). When `arity > 1`, it is added to the multivariate registry
-and can be applied to whole arrays (e.g. `crossentropy(p, q)`).
+Register `f` under `op` for calls with `arity` arguments. Ordinary calls use
+`ChainRulesCore.rrule(f, args...)` on the whole arguments. Dotted calls use
+the scalar rule elementwise and sum cotangents over broadcast dimensions.
+Unary dotted calls fall back to ForwardDiff when no scalar rule is defined.
 """
 function register_chainrules_operator(
     registry::OperatorRegistry,
@@ -111,26 +112,9 @@ function register_chainrules_operator(
     f::Function;
     arity::Int,
 )
-    if haskey(registry.chainrules_operators, op)
-        error("Chain-rules operator $op is already registered.")
+    return _register_operator(registry, op, arity) do
+        return _ChainRulesOperator(f, arity)
     end
-    if arity == 1
-        if haskey(registry.univariate_operator_to_id, op)
-            error("Operator $op is already registered.")
-        end
-        push!(registry.univariate_operators, op)
-        registry.univariate_operator_to_id[op] =
-            length(registry.univariate_operators)
-    else
-        if haskey(registry.multivariate_operator_to_id, op)
-            error("Operator $op is already registered.")
-        end
-        push!(registry.multivariate_operators, op)
-        registry.multivariate_operator_to_id[op] =
-            length(registry.multivariate_operators)
-    end
-    registry.chainrules_operators[op] = f
-    return
 end
 
 """
