@@ -115,24 +115,20 @@ function _parse_univariate_expression(
     x::Expr,
     parent_index::Int,
 )
-    @assert Meta.isexpr(x, :call, 2) || Meta.isexpr(x, :., 2)
-    broadcasted = false
-    if Meta.isexpr(x, :.)
-        broadcasted = true
+    @assert Meta.isexpr(x, :call, 2)
+    name = x.args[1]
+    broadcasted = name isa Symbol && startswith(string(name), ".")
+    if broadcasted
+        name = Symbol(string(name)[2:end])
     end
-    # if first char of x is a dot, then it is broadcasted and we should look up the operator without the dot
-    if x.args[1] isa Symbol && startswith(string(x.args[1]), ".")
-        x = Expr(:call, Symbol(string(x.args[1])[2:end]), x.args[2:end]...)
-        broadcasted = true
-    end
-    id = get(data.operators.univariate_operator_to_id, x.args[1], nothing)
+    id = get(data.operators.univariate_operator_to_id, name, nothing)
     if id === nothing
         # It may also be a multivariate operator like * with one argument.
-        if haskey(data.operators.multivariate_operator_to_id, x.args[1])
+        if haskey(data.operators.multivariate_operator_to_id, name)
             _parse_multivariate_expression(stack, data, expr, x, parent_index)
             return
         end
-        throw(MOI.UnsupportedNonlinearOperator(x.args[1]))
+        throw(MOI.UnsupportedNonlinearOperator(name))
     end
     if broadcasted
         push!(
@@ -172,8 +168,10 @@ function _parse_expression(stack, data, expr, x, parent_index)
             _parse_multivariate_expression(stack, data, expr, x, parent_index)
         end
     elseif Meta.isexpr(x, :.)
-        # This is a special case for handling univariate broadcasted operators
-        _parse_univariate_expression(stack, data, expr, x, parent_index)
+        name, args = x.args
+        @assert Meta.isexpr(args, :tuple)
+        call = Expr(:call, Symbol(".", name), args.args...)
+        _parse_expression(stack, data, expr, call, parent_index)
     elseif Meta.isexpr(x, :comparison)
         _parse_comparison_expression(stack, data, expr, x, parent_index)
     elseif Meta.isexpr(x, :...)

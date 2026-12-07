@@ -14,7 +14,7 @@ include(joinpath(@__DIR__, "Transformer.jl"))
 # `Symbol(my_relu)` resolves to `:my_relu` (rather than a generated closure
 # name) and so `ChainRulesCore.rrule` can be overloaded for `my_crossentropy`.
 my_relu(x) = max(zero(x), x)
-# No need to define any ChainRules because FiniteDiff is used in the broadcast.
+# Exercises the ForwardDiff fallback for a unary broadcast without an rrule.
 
 function my_crossentropy(p, q)
     return -sum(q .* log.(p .+ 1e-3))
@@ -817,6 +817,219 @@ function test_transformer_mlp_gradient()
             ) / (2h)
     end
     @test isapprox(g, g_fd; rtol = 1e-4)
+    return
+end
+
+# Restrict the scalar functions to Float64 so ForwardDiff cannot supply
+# the derivatives in place of the registered rules.
+rule_square(x::Float64) = x^2
+rule_product(x::Float64, y::Float64) = x * y
+
+function ChainRulesCore.rrule(::typeof(rule_square), x::Float64)
+    return rule_square(x), Δ::Float64 -> (ChainRulesCore.NoTangent(), 2x * Δ)
+end
+
+function ChainRulesCore.rrule(::typeof(rule_product), x::Float64, y::Float64)
+    function pullback(Δ::Float64)
+        return ChainRulesCore.NoTangent(), ChainRulesCore.@thunk(Δ * y), Δ * x
+    end
+    return rule_product(x, y), pullback
+end
+
+pair_products(x::AbstractVector) = [x[1] * x[2], x[2] * x[3]]
+
+function ChainRulesCore.rrule(::typeof(pair_products), x::AbstractVector)
+    function pullback(Δ::AbstractVector)
+        dx = ChainRulesCore.@thunk [
+            Δ[1] * x[2],
+            Δ[1] * x[1] + Δ[2] * x[3],
+            Δ[2] * x[2],
+        ]
+        return ChainRulesCore.NoTangent(), dx
+    end
+    return pair_products(x), pullback
+end
+
+weighted_sum(w, unused, x) = w * sum(x)
+
+function ChainRulesCore.rrule(::typeof(weighted_sum), w::Real, unused::Real, x)
+    function pullback(Δ::Real)
+        dw = Δ * sum(x)
+        dx = Δ .* w .* one.(x)
+        return ChainRulesCore.NoTangent(),
+        dw,
+        ChainRulesCore.@thunk(ChainRulesCore.ZeroTangent()),
+        dx
+    end
+    return weighted_sum(w, unused, x), pullback
+end
+
+function test_chainrules_whole_array()
+    model = Model()
+    @variable(model, x[1:3], container = ArrayDiff.ArrayOfVariables)
+    @variable(model, w)
+    mode = ArrayDiff.Mode()
+    ad = ArrayDiff.model(mode)
+    pairs = ArrayDiff.add_operator(ad, 1, pair_products; name = :pairs)
+    total = ArrayDiff.add_operator(ad, 3, weighted_sum)
+    result = pairs(x)
+    @test size(result) == (2,)
+    loss = total(w, w, result)
+    @test loss.args[3] === result
+    ArrayDiff.set_residual!(ad, JuMP.moi_function(result))
+    ArrayDiff.set_objective(ad, JuMP.moi_function(model, loss))
+    evaluator = ArrayDiff.Evaluator(ad, mode, index.(all_variables(model)))
+    MOI.initialize(evaluator, [:Grad, :JacVec])
+    X = [2.0, 3.0, 4.0, 5.0]
+    @test ArrayDiff.eval_residual!(evaluator, zeros(2), X) == [6, 12]
+    g = zeros(4)
+    for Δ in ([2.0, -1.0], [1.0, 4.0])
+        ArrayDiff.eval_residual_jtprod!(evaluator, g, X, Δ)
+        @test g == [3Δ[1], 2Δ[1] + 4Δ[2], 3Δ[2], 0]
+    end
+    @test MOI.eval_objective(evaluator, X) == 90
+    MOI.eval_objective_gradient(evaluator, g, X)
+    @test g == [15, 30, 15, 18]
+    return
+end
+
+function test_chainrules_broadcast_singletons()
+    model = Model()
+    @variable(model, u[1:2, 1:1], container = ArrayDiff.ArrayOfVariables)
+    @variable(model, v[1:1, 1:3], container = ArrayDiff.ArrayOfVariables)
+    @variable(model, w)
+    mode = ArrayDiff.Mode()
+    ad = ArrayDiff.model(mode)
+    square = ArrayDiff.add_operator(ad, 1, rule_square; name = :square)
+    product = ArrayDiff.add_operator(ad, 2, rule_product; name = :product)
+    total = ArrayDiff.add_operator(ad, 3, weighted_sum)
+    result = total.(w, w, square.(product.(u, v)))
+    @test size(result) == (2, 3)
+    @test only(result.args[3].args).head == :product
+    @test only(square.([w])).head == :square
+    @test size(rule_product.(u, w)) == size(rule_product.(w, u)) == size(u)
+    @test product.([2.0], [3.0]) == [6.0]
+    @test total(3.0, 0.0, [1.0, 2.0]) == 9.0
+    ArrayDiff.set_residual!(ad, JuMP.moi_function(result))
+    evaluator = ArrayDiff.Evaluator(ad, mode, index.(all_variables(model)))
+    MOI.initialize(evaluator, [:JacVec])
+    Δ = [1.0 -3.0 0.5; -2.0 7.0 4.0]
+    for X in (collect(1.0:6.0), collect(-2.0:3.0))
+        U = reshape(X[1:2], 2, 1)
+        V = reshape(X[3:5], 1, 3)
+        W = X[6]
+        P = U .* V
+        @test ArrayDiff.eval_residual!(evaluator, zeros(6), X) ==
+              vec(W .* P .^ 2)
+        g = ArrayDiff.eval_residual_jtprod!(evaluator, zeros(6), X, vec(Δ))
+        dP = 2W .* P .* Δ
+        @test g == [
+            vec(sum(dP .* V; dims = 2));
+            vec(sum(dP .* U; dims = 1));
+            sum(Δ .* P .^ 2)
+        ]
+    end
+    return
+end
+
+# Deliberately declare the wrong shape to exercise the diagnostic at the
+# point where the primal from the rule is written to the tape.
+bad_shape(x) = [x, x]
+ArrayDiff.infer_sizes(::typeof(bad_shape), s) = (3,)
+function ChainRulesCore.rrule(::typeof(bad_shape), x::Real)
+    return bad_shape(x), Δ -> (ChainRulesCore.NoTangent(), sum(Δ))
+end
+
+function test_chainrules_invalid_primal_shape()
+    model = Model()
+    @variable(model, x)
+    mode = ArrayDiff.Mode()
+    ad = ArrayDiff.model(mode)
+    op = ArrayDiff.add_operator(ad, 1, bad_shape)
+    ArrayDiff.set_residual!(ad, JuMP.moi_function(op(x)))
+    evaluator = ArrayDiff.Evaluator(ad, mode, [index(x)])
+    MOI.initialize(evaluator, [:JacVec])
+    @test_throws DimensionMismatch ArrayDiff.eval_residual!(
+        evaluator,
+        zeros(3),
+        [1.0],
+    )
+    return
+end
+
+function test_chainrules_empty_broadcast_and_scalar_fallback()
+    model = Model()
+    @variable(model, x)
+    mode = ArrayDiff.Mode()
+    ad = ArrayDiff.model(mode)
+    relu = ArrayDiff.add_operator(ad, 1, my_relu; name = :relu)
+    product = ArrayDiff.add_operator(ad, 2, rule_product)
+    @test_throws ArgumentError product(x)
+    @test_throws ArgumentError product.(x)
+    @test relu(-3.0) == 0.0
+    ArrayDiff.set_residual!(ad, JuMP.moi_function(product.(x, Float64[])))
+    ArrayDiff.set_objective(ad, JuMP.moi_function(relu.(x)))
+    evaluator = ArrayDiff.Evaluator(ad, mode, [index(x)])
+    MOI.initialize(evaluator, [:Grad, :JacVec])
+    @test ArrayDiff.eval_residual!(evaluator, Float64[], [3.0]) == Float64[]
+    @test ArrayDiff.eval_residual_jtprod!(evaluator, [NaN], [3.0], Float64[]) ==
+          [0.0]
+    for v in (-3.0, 3.0)
+        @test MOI.eval_objective(evaluator, [v]) == my_relu(v)
+        g = [NaN]
+        MOI.eval_objective_gradient(evaluator, g, [v])
+        @test only(g) == (v > 0)
+    end
+    # ForwardDiff's fallback applies only to the scalar rule of a broadcast.
+    ArrayDiff.set_objective(ad, JuMP.moi_function(relu(x)))
+    evaluator = ArrayDiff.Evaluator(ad, mode, [index(x)])
+    MOI.initialize(evaluator, [:Grad])
+    @test_throws ArgumentError MOI.eval_objective(evaluator, [3.0])
+    return
+end
+
+function test_chainrules_mixed_registration()
+    ad = ArrayDiff.Model()
+    x, y = MOI.VariableIndex.(1:2)
+    ArrayDiff.register_operator(ad, :shift, 1, x -> x + 1)
+    ArrayDiff.add_operator(ad, 1, rule_square)
+    ArrayDiff.register_operator(ad, :double, 1, x -> 2x)
+    ArrayDiff.register_operator(ad, :plus, 2, +)
+    ArrayDiff.add_operator(ad, 2, rule_product)
+    ArrayDiff.register_operator(ad, :minus, 2, -)
+    @test_throws ErrorException ArrayDiff.add_operator(
+        ad,
+        2,
+        rule_product;
+        name = :shift,
+    )
+    @test_throws ErrorException ArrayDiff.register_operator(
+        ad,
+        :rule_product,
+        1,
+        identity,
+    )
+    @test_throws ArgumentError ArrayDiff.add_operator(ad, 0, rule_square)
+    ArrayDiff.set_objective(
+        ad,
+        :(plus(
+            rule_square(double($x)),
+            minus(rule_product.($x, $y), shift($y)),
+        )),
+    )
+    evaluator = ArrayDiff.Evaluator(ad, ArrayDiff.Mode(), [x, y])
+    @test :Hess ∉ MOI.features_available(evaluator)
+    MOI.initialize(evaluator, [:Grad])
+    X = [3.0, 2.0]
+    @test MOI.eval_objective(evaluator, X) == 39
+    g = zeros(2)
+    MOI.eval_objective_gradient(evaluator, g, X)
+    @test g == [26, 2]
+    # The same symbol called with the wrong number of children must fail
+    # before the tape tries to construct or evaluate the rule.
+    ArrayDiff.set_objective(ad, :(rule_product($x, $y, $x)))
+    evaluator = ArrayDiff.Evaluator(ad, ArrayDiff.Mode(), [x, y])
+    @test_throws ArgumentError MOI.initialize(evaluator, [:Grad])
     return
 end
 

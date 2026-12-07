@@ -457,27 +457,8 @@ end
 # same shape — dispatching on `(typeof(broadcasted), typeof(op))` instead of
 # defining a parallel marker type.
 
-# Broadcasted +, -, *, /: combine via Julia's broadcasting axis-combination
-# rules. Output ndims = max child ndims; size in each dim is the max size > 1.
-function infer_sizes(
-    ::typeof(Base.broadcasted),
-    ::Union{typeof(+),typeof(-),typeof(*),typeof(/)},
-    shapes...,
-)
-    nd = maximum(length, shapes; init = 0)
-    out = ones(Int, nd)
-    for sz in shapes
-        for j in eachindex(sz)
-            if sz[j] > 1
-                if out[j] == 1
-                    out[j] = sz[j]
-                else
-                    @assert out[j] == sz[j]
-                end
-            end
-        end
-    end
-    return out
+function infer_sizes(::typeof(Base.broadcasted), op, shapes...)
+    return Broadcast.broadcast_shape((), map(Tuple, shapes)...)
 end
 
 # Broadcasted ^: scalar exponent, base shape preserved
@@ -535,24 +516,21 @@ function _sum_dims_shape(
     end
 end
 
-# Resolve a multivariate tape node's operator to the Julia `Function` whose
-# `infer_sizes` method computes its output shape.
-# Type-unstable on purpose — called only at setup time.
-function _shape_op(node::Node, operators)
-    @assert node.type == NODE_CALL_MULTIVARIATE ||
-            node.type == NODE_CALL_MULTIVARIATE_BROADCASTED
-    if node.index in eachindex(DEFAULT_MULTIVARIATE_OPERATORS)
-        sym = DEFAULT_MULTIVARIATE_OPERATORS[node.index]
-        return _default_op_function(sym)
+# Built-in unary shapes are handled separately below.
+function _shape_op(node, registry, nargs)
+    if node.type != NODE_CALL_UNIVARIATE &&
+       node.index in eachindex(DEFAULT_MULTIVARIATE_OPERATORS)
+        return _default_op_function(DEFAULT_MULTIVARIATE_OPERATORS[node.index])
+    elseif registry === nothing
+        return nothing
     end
-    if operators !== nothing &&
-       node.index in eachindex(operators.multivariate_operators)
-        op_sym = operators.multivariate_operators[node.index]
-        if haskey(operators.chainrules_operators, op_sym)
-            return operators.chainrules_operators[op_sym]
-        end
+    op = if node.type == NODE_CALL_UNIVARIATE
+        _registered_univariate(registry, node.index)
+    else
+        _registered_multivariate(registry, node.index)
     end
-    return nothing
+    # Legacy scalar callbacks always produce a scalar.
+    return op isa _ChainRulesOperator ? _operator_function(op, nargs) : nothing
 end
 
 function _infer_sizes(
@@ -581,75 +559,59 @@ function _infer_sizes(
         end
         children_indices = SparseArrays.nzrange(adj, k)
         N = length(children_indices)
-        if node.type == NODE_CALL_MULTIVARIATE ||
-           node.type == NODE_CALL_MULTIVARIATE_BROADCASTED
-            op = _shape_op(node, operators)
-            if op === nothing
-                continue  # TODO user-defined operators
-            end
-            if op === _sum_dims_op
-                out_sz = _sum_dims_shape(
-                    sizes,
-                    nodes,
-                    children_arr,
-                    children_indices,
-                    block_shapes,
-                    const_values,
-                )
-            else
-                # Pass shape views directly — no Tuple/Vector conversion. The
-                # `infer_sizes` methods are generic over indexable containers.
-                child_shapes = ntuple(
-                    i -> _size(sizes, children_arr[children_indices[i]]),
-                    N,
-                )
-                out_sz = if node.type == NODE_CALL_MULTIVARIATE_BROADCASTED
-                    infer_sizes(Base.broadcasted, op, child_shapes...)
-                else
-                    infer_sizes(op, child_shapes...)
-                end
-            end
-            _add_size!(sizes, k, out_sz)
-        elseif node.type == NODE_CALL_UNIVARIATE
-            if !(
-                node.index in
-                eachindex(MOI.Nonlinear.DEFAULT_UNIVARIATE_OPERATORS)
-            )
-                # TODO user-defined operators
-                continue
-            end
+        if node.type == NODE_CALL_UNIVARIATE_BROADCASTED
             @assert N == 1
-            op = MOI.Nonlinear.DEFAULT_UNIVARIATE_OPERATORS[node.index]
-            if op == :+ || op == :-
+            _copy_size!(sizes, k, children_arr[first(children_indices)])
+            continue
+        elseif node.type == NODE_CALL_UNIVARIATE &&
+               node.index in eachindex(Nonlinear.DEFAULT_UNIVARIATE_OPERATORS)
+            @assert N == 1
+            name = Nonlinear.DEFAULT_UNIVARIATE_OPERATORS[node.index]
+            if name in (:+, :-)
                 _copy_size!(sizes, k, children_arr[first(children_indices)])
             else
                 _assert_scalar_children(
                     sizes,
                     children_arr,
                     children_indices,
-                    op,
+                    name,
                 )
             end
-        elseif node.type == NODE_CALL_UNIVARIATE_BROADCASTED
-            if !(
-                node.index in
-                eachindex(MOI.Nonlinear.DEFAULT_UNIVARIATE_OPERATORS)
+            continue
+        elseif !(
+            node.type in (
+                NODE_CALL_UNIVARIATE,
+                NODE_CALL_MULTIVARIATE,
+                NODE_CALL_MULTIVARIATE_BROADCASTED,
             )
-                if operators !== nothing &&
-                   node.index in eachindex(operators.univariate_operators) &&
-                   haskey(
-                       operators.chainrules_operators,
-                       operators.univariate_operators[node.index],
-                   )
-                    @assert N == 1
-                    _copy_size!(sizes, k, children_arr[first(children_indices)])
-                    continue
-                end
-                error("TODO user-defined operators")
-            end
-            @assert N == 1
-            _copy_size!(sizes, k, children_arr[first(children_indices)])
+        )
+            continue
         end
+        op = _shape_op(node, operators, N)
+        if op === nothing
+            continue
+        end
+        if op === _sum_dims_op
+            out_sz = _sum_dims_shape(
+                sizes,
+                nodes,
+                children_arr,
+                children_indices,
+                block_shapes,
+                const_values,
+            )
+        else
+            # Pass shape views directly — no Tuple/Vector conversion. The
+            # `infer_sizes` methods are generic over indexable containers.
+            child_shapes =
+                ntuple(i -> _size(sizes, children_arr[children_indices[i]]), N)
+            out_sz = if node.type == NODE_CALL_MULTIVARIATE_BROADCASTED
+                infer_sizes(Base.broadcasted, op, child_shapes...)
+            else
+                infer_sizes(op, child_shapes...)
+            end
+        end
+        _add_size!(sizes, k, out_sz)
     end
     for k in eachindex(nodes)
         sizes.storage_offset[k+1] = sizes.storage_offset[k] + _length(sizes, k)

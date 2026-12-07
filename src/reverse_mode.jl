@@ -108,8 +108,8 @@ function _forward_eval(
     d::NLPEvaluator,
     x::AbstractVector{T},
 ) where {T}
-    @assert length(f.forward_storage) >= length(f.nodes)
-    @assert length(f.partials_storage) >= length(f.nodes)
+    @assert length(f.forward_storage) >= _length(f.sizes)
+    @assert length(f.partials_storage) >= _length(f.sizes)
     operators = d.data.operators
     # f.nodes is already in order such that parents always appear before
     # children, so a backwards pass through f.nodes is a forward pass through
@@ -150,13 +150,17 @@ function _forward_eval(
                     return _forward!(op, f, k, children)
                 end
             else
-                _forward_registered!(f, d, k, node.index, children)
+                op = _registered_multivariate(operators, node.index)
+                _forward_registered!(op, f, d, k, children, false)
             end
         elseif node.type == NODE_CALL_MULTIVARIATE_BROADCASTED
             if node.index <= operators.multivariate_user_operator_start
                 _dispatch_multivariate(node.index) do op
                     return _forward!(Base.broadcasted, op, f, k, children)
                 end
+            else
+                op = _registered_multivariate(operators, node.index)
+                _forward_registered!(op, f, d, k, children, true)
             end
         elseif node.type == NODE_CALL_UNIVARIATE ||
                node.type == NODE_CALL_UNIVARIATE_BROADCASTED
@@ -170,14 +174,8 @@ function _forward_eval(
                     return _forward!(op, f, k, child)
                 end
             else
-                _forward_registered_univariate!(
-                    operators,
-                    node.index,
-                    dotted,
-                    f,
-                    k,
-                    child,
-                )
+                op = _registered_univariate(operators, node.index)
+                _forward_registered!(op, f, d, k, children, dotted)
             end
         elseif node.type == NODE_COMPARISON
             _dispatch_comparison(node.index) do op
@@ -195,20 +193,19 @@ function _forward_eval(
     return
 end
 
-function _forward_registered!(f, d, k, id, children)
-    registry = d.data.operators
-    name = registry.multivariate_operators[id]
-    if haskey(registry.chainrules_operators, name)
-        user_f = registry.chainrules_operators[name]
-        return _forward_chainrules_multivariate!(
-            f,
-            k,
-            collect(children),
-            user_f,
+function _forward_registered!(
+    operator::Nonlinear._MultivariateOperator,
+    f,
+    d,
+    k,
+    children,
+    dotted,
+)
+    if dotted
+        error(
+            "Broadcasting a multivariate operator requires a UserDefinedArrayOperator.",
         )
     end
-    offset = id - registry.multivariate_user_operator_start
-    operator = registry.registered_multivariate_operators[offset]
     n = length(children)
     @assert n == operator.N
     x = _UnsafeVectorView(d.jac_storage, n)
@@ -227,19 +224,15 @@ function _forward_registered!(f, d, k, id, children)
     return
 end
 
-function _forward_registered_univariate!(registry, id, dotted, f, k, child)
-    name = registry.univariate_operators[id]
-    if dotted && haskey(registry.chainrules_operators, name)
-        user_f = registry.chainrules_operators[name]
-        out = _view_linear(f.forward_storage, f.sizes, k)
-        inp = _view_linear(f.forward_storage, f.sizes, child)
-        partials = _view_linear(f.partials_storage, f.sizes, child)
-        out .= user_f.(inp)
-        partials .= ForwardDiff.derivative.(user_f, inp)
-        return
-    end
-    offset = id - registry.univariate_user_operator_start
-    operator = registry.registered_univariate_operators[offset]
+function _forward_registered!(
+    operator::_UnivariateOperator,
+    f,
+    d,
+    k,
+    children,
+    dotted,
+)
+    child = only(children)
     for j in _eachindex(f.sizes, k)
         x = @j f.forward_storage[child]
         y, dy = eval_univariate_function_and_gradient(operator, x)
@@ -249,97 +242,129 @@ function _forward_registered_univariate!(registry, id, dotted, f, k, child)
     return
 end
 
-"""
-    _chainrules_forward_kernel!(pullback_ref, user_f, out, args...)
-
-`_reshape_call`-style kernel for the forward pass of a chain-rules operator.
-`out` is the natural-shape view (0-D / 1-D linear / 2-D `ReshapedArray`) of
-node `k` in `forward_storage`, and `args` are the natural-shape views of the
-children. We call `ChainRulesCore.rrule(user_f, args...)` so the user's
-function sees the same matrix / vector / scalar shapes it would see outside
-the AD tape, stash the pullback for the reverse pass, and write the value
-into `out` via a shape-preserving broadcast.
-"""
-function _chainrules_forward_kernel!(
-    pullback_ref::Base.RefValue{Any},
-    user_f::F,
-    out,
-    args::Vararg{Any,N},
-) where {F,N}
-    y, pullback = ChainRulesCore.rrule(user_f, args...)
-    pullback_ref[] = pullback
-    out .= y
-    return
+# User rules receive Julia scalars and arrays in their original shapes.
+function _node_view(storage, sizes, k)
+    return reshape(_view_linear(storage, sizes, k), Tuple(_size(sizes, k)))
 end
 
-"""
-    _chainrules_reverse_kernel!(pullback, parent_cot, child_cots...)
+_rule_argument(x) = x
+# Copy the single value to the host for rules taking a scalar on a device tape.
+_rule_argument(x::AbstractArray{T,0}) where {T} = Array(x)[]
 
-`_reshape_call`-style kernel for the reverse pass. `parent_cot` is the
-natural-shape view of node `k` in `reverse_storage` (which holds the
-incoming cotangent of the operator's output), and `child_cots[i]` is the
-natural-shape view of the `i`-th child in `reverse_storage`. We call the
-pullback with `parent_cot` (matching the shape it returned in forward)
-and write each input cotangent back into the child's view, again via a
-shape-preserving broadcast.
-"""
-function _chainrules_reverse_kernel!(
-    pullback,
-    parent_cot,
-    child_cots::Vararg{Any,N},
-) where {N}
-    cots = pullback(parent_cot)
-    # `cots[1]` is the cotangent of `user_f` itself, usually `NoTangent()`.
-    for i in 1:N
-        cot = cots[i+1]
-        cview = child_cots[i]
-        if cot isa ChainRulesCore.AbstractZero
-            fill!(cview, zero(eltype(cview)))
-        else
-            cview .= cot
-        end
+function _forward_registered!(
+    operator::_ChainRulesOperator,
+    tape,
+    d,
+    k,
+    children,
+    dotted,
+)
+    out = _node_view(tape.forward_storage, tape.sizes, k)
+    args = map(Tuple(children)) do child
+        return _rule_argument(_node_view(tape.forward_storage, tape.sizes, child))
+    end
+    tape.chainrules_pullbacks[k] = if dotted
+        _forward_rrule!(Base.broadcasted, operator.f, out, args...)
+    else
+        _forward_rrule!(operator.f, out, args...)
     end
     return
 end
 
-# Build the `(k, children...)` `NTuple{N+1,Int}` that `_reshape_call`
-# expects. The result is type-unstable in `N`, but the chain-rules path is
-# the slow path so we accept the dispatch cost.
-@inline _chainrules_nodes(k::Int, children::Vector{Int}) =
-    (k, Tuple(children)...)
+function _require_rrule(f, args, rule)
+    if rule === nothing
+        types = typeof.(args)
+        throw(
+            ArgumentError(
+                "No ChainRulesCore.rrule for $f with argument types $types.",
+            ),
+        )
+    end
+    return rule
+end
 
-function _forward_chainrules_multivariate!(
-    f::_SubexpressionStorage,
-    k::Int,
-    children::Vector{Int},
-    user_f,
-)
-    pullback_ref = Ref{Any}(nothing)
-    _reshape_call(
-        f.forward_storage,
-        f.sizes,
-        _chainrules_nodes(k, children),
-        _chainrules_forward_kernel!,
-        (pullback_ref, user_f),
-    )
-    f.chainrules_pullbacks[k] = pullback_ref[]
+function _forward_rrule!(f, out, args...)
+    y, pullback = _require_rrule(f, args, ChainRulesCore.rrule(f, args...))
+    if size(y) != size(out)
+        throw(
+            DimensionMismatch(
+                "Operator $f returned size $(size(y)), expected $(size(out)).",
+            ),
+        )
+    end
+    out .= y
+    return pullback
+end
+
+function _scalar_rrule(f, args...)
+    rule = ChainRulesCore.rrule(f, args...)
+    if rule === nothing && length(args) == 1
+        x = only(args)
+        dy = ForwardDiff.derivative(f, x)
+        function pullback(Δ)
+            dx = iszero(Δ) && !isfinite(dy) ? Δ : Δ * dy
+            return ChainRulesCore.NoTangent(), dx
+        end
+        return f(x), pullback
+    end
+    return _require_rrule(f, args, rule)
+end
+
+struct _BroadcastPullback{P}
+    pullbacks::P
+end
+
+function _forward_rrule!(::typeof(Base.broadcasted), f, out, args...)
+    if ndims(out) == 0
+        y, pullback = _scalar_rrule(f, args...)
+        out .= y
+        return pullback
+    end
+    rules = broadcast(_scalar_rrule, Ref(f), args...)
+    out .= first.(rules)
+    return _BroadcastPullback(last.(rules))
+end
+
+function _tangent_value(cotangent, ::Type{T}) where {T}
+    value = ChainRulesCore.unthunk(cotangent)
+    return value isa ChainRulesCore.AbstractZero ? zero(T) : value
+end
+
+function _write_cotangents!(pullback, seed, destinations)
+    cots = Base.tail(pullback(_rule_argument(seed)))
+    for (i, dest) in enumerate(destinations)
+        dest .= _tangent_value(cots[i], eltype(dest))
+    end
     return
 end
 
-function _reverse_chainrules_multivariate!(
-    f::_SubexpressionStorage,
-    k::Int,
-    children::Vector{Int},
-)
-    pullback = f.chainrules_pullbacks[k]
-    _reshape_call(
-        f.reverse_storage,
-        f.sizes,
-        _chainrules_nodes(k, children),
-        _chainrules_reverse_kernel!,
-        (pullback,),
-    )
+function _write_cotangents!(rule::_BroadcastPullback, seed, destinations)
+    cots = map(rule.pullbacks, seed) do pullback, Δ
+        return Base.tail(pullback(Δ))
+    end
+    for (i, dest) in enumerate(destinations)
+        fill!(dest, zero(eltype(dest)))
+        # Sum the contributions from all output indices sharing this input.
+        Base.mapreducedim!(
+            c -> _tangent_value(c[i], eltype(dest)),
+            Base.add_sum,
+            dest,
+            cots,
+        )
+    end
     return
+end
+
+function _reverse_registered!(tape, k, children)
+    pullback = get(tape.chainrules_pullbacks, k, nothing)
+    if pullback === nothing
+        return _reverse_diagonal!(tape, k, children)
+    end
+    seed = _node_view(tape.reverse_storage, tape.sizes, k)
+    destinations = map(Tuple(children)) do child
+        return _node_view(tape.reverse_storage, tape.sizes, child)
+    end
+    return _write_cotangents!(pullback, seed, destinations)
 end
 
 """
@@ -375,10 +400,8 @@ function _reverse_eval(
                 _dispatch_multivariate(node.index) do op
                     return _reverse!(op, f, k, children)
                 end
-            elseif haskey(f.chainrules_pullbacks, k)
-                _reverse_chainrules_multivariate!(f, k, collect(children))
             else
-                _reverse_diagonal!(f, k, children)
+                _reverse_registered!(f, k, children)
             end
         elseif node.type == NODE_CALL_MULTIVARIATE_BROADCASTED
             if node.index in eachindex(DEFAULT_MULTIVARIATE_OPERATORS)
@@ -386,7 +409,7 @@ function _reverse_eval(
                     return _reverse!(Base.broadcasted, op, f, k, children)
                 end
             else
-                _reverse_diagonal!(f, k, children)
+                _reverse_registered!(f, k, children)
             end
         elseif node.type == NODE_CALL_UNIVARIATE ||
                node.type == NODE_CALL_UNIVARIATE_BROADCASTED
@@ -399,7 +422,7 @@ function _reverse_eval(
                     return _reverse!(op, f, k, child)
                 end
             else
-                _reverse_diagonal!(f, k, children)
+                _reverse_registered!(f, k, children)
             end
         end
     end

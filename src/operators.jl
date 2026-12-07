@@ -124,18 +124,38 @@ function _UnivariateOperator(::Symbol, f::Function, f′::Function, f′′::Fun
     return _UnivariateOperator(f, f′, f′′)
 end
 
+struct _ChainRulesOperator{F}
+    f::F
+    N::Int
+end
+
+_operator_function(f, ::Int) = f
+
+function _operator_function(op::_ChainRulesOperator, nargs::Int)
+    if nargs != op.N
+        throw(
+            ArgumentError(
+                "Expected $(op.N) arguments for $(op.f), got $nargs.",
+            ),
+        )
+    end
+    return op.f
+end
+
 struct OperatorRegistry
     # NODE_CALL_UNIVARIATE
     univariate_operators::Vector{Symbol}
     univariate_operator_to_id::Dict{Symbol,Int}
     univariate_user_operator_start::Int
-    registered_univariate_operators::Vector{_UnivariateOperator}
+    registered_univariate_operators::Vector{
+        Union{_UnivariateOperator,_ChainRulesOperator},
+    }
     # NODE_CALL_MULTIVARIATE
     multivariate_operators::Vector{Symbol}
     multivariate_operator_to_id::Dict{Symbol,Int}
     multivariate_user_operator_start::Int
     registered_multivariate_operators::Vector{
-        MOI.Nonlinear._MultivariateOperator,
+        Union{MOI.Nonlinear._MultivariateOperator,_ChainRulesOperator},
     }
     # NODE_LOGIC
     logic_operators::Vector{Symbol}
@@ -143,14 +163,6 @@ struct OperatorRegistry
     # NODE_COMPARISON
     comparison_operators::Vector{Symbol}
     comparison_operator_to_id::Dict{Symbol,Int}
-    # ChainRules-backed user operators. Keyed by the symbol that appears in
-    # the tape (the `head` of an `ArrayNonlinearFunction`). The value is the
-    # plain Julia function; the function's reverse-mode derivative is obtained
-    # via `ChainRulesCore.rrule(f, args...)`. These operators are also added
-    # to `multivariate_operators` (or `univariate_operators` for `arity == 1`)
-    # so the parser routes them through the standard
-    # `NODE_CALL_MULTIVARIATE` / `NODE_CALL_UNIVARIATE_BROADCASTED` paths.
-    chainrules_operators::Dict{Symbol,Any}
     function OperatorRegistry()
         univariate_operators = copy(MOI.Nonlinear.DEFAULT_UNIVARIATE_OPERATORS)
         multivariate_operators = copy(DEFAULT_MULTIVARIATE_OPERATORS)
@@ -163,14 +175,14 @@ struct OperatorRegistry
                 op => i for (i, op) in enumerate(univariate_operators)
             ),
             length(univariate_operators),
-            _UnivariateOperator[],
+            Union{_UnivariateOperator,_ChainRulesOperator}[],
             # NODE_CALL
             multivariate_operators,
             Dict{Symbol,Int}(
                 op => i for (i, op) in enumerate(multivariate_operators)
             ),
             length(multivariate_operators),
-            MOI.Nonlinear._MultivariateOperator[],
+            Union{MOI.Nonlinear._MultivariateOperator,_ChainRulesOperator}[],
             # NODE_LOGIC
             logic_operators,
             Dict{Symbol,Int}(op => i for (i, op) in enumerate(logic_operators)),
@@ -179,9 +191,18 @@ struct OperatorRegistry
             Dict{Symbol,Int}(
                 op => i for (i, op) in enumerate(comparison_operators)
             ),
-            Dict{Symbol,Any}(),
         )
     end
+end
+
+function _registered_univariate(registry, id)
+    offset = id - registry.univariate_user_operator_start
+    return registry.registered_univariate_operators[offset]
+end
+
+function _registered_multivariate(registry, id)
+    offset = id - registry.multivariate_user_operator_start
+    return registry.registered_multivariate_operators[offset]
 end
 
 # Inline the callback into each branch so the rule sees the concrete function

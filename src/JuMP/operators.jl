@@ -40,7 +40,12 @@ function __broadcast(
 end
 
 function _broadcast(::Type{V}, op::Function, args...) where {V}
-    return __broadcast(V, Broadcast.combine_axes(args...), op, Any[args...])
+    return __broadcast(
+        V,
+        Broadcast.combine_axes(map(Base.broadcastable, args)...),
+        op,
+        Any[args...],
+    )
 end
 
 function Base.broadcasted(op::Function, x::AbstractJuMPArray)
@@ -63,11 +68,19 @@ function Base.broadcasted(
     return _broadcast(JuMP.variable_ref_type(x), op, x, y)
 end
 
-function Base.broadcasted(op::Function, x::AbstractJuMPArray, y::Number)
+function Base.broadcasted(
+    op::Function,
+    x::AbstractJuMPArray,
+    y::Union{Number,JuMP.AbstractJuMPScalar},
+)
     return _broadcast(JuMP.variable_ref_type(x), op, x, y)
 end
 
-function Base.broadcasted(op::Function, x::Number, y::AbstractJuMPArray)
+function Base.broadcasted(
+    op::Function,
+    x::Union{Number,JuMP.AbstractJuMPScalar},
+    y::AbstractJuMPArray,
+)
     return _broadcast(JuMP.variable_ref_type(y), op, x, y)
 end
 
@@ -194,14 +207,6 @@ function evaluator(
 end
 
 # ── User-defined array operators ─────────────────────────────────────────────
-#
-# `add_operator(model, arity, f)` registers `f` on the `ArrayDiff.Model` via
-# the [`UserDefinedArrayOperator`](@ref) attribute and returns a
-# `JuMP.NonlinearOperator` wrapping `f`. When the returned operator is called
-# with at least one `AbstractJuMPArray` argument, the dispatch methods below
-# build either a `GenericArrayExpr` (when `f` returns an array) or a
-# `JuMP.GenericNonlinearExpr` (scalar output) with that `name`. The reverse-
-# mode derivative is pulled from `ChainRulesCore.rrule` at evaluator time.
 
 """
     add_operator(model::Model, arity::Int, f::Function; name::Symbol = Symbol(f))
@@ -209,9 +214,10 @@ end
 Register `f` as a user-defined array operator on `model` and return a
 `JuMP.NonlinearOperator` wrapping it. Mirrors `JuMP.add_nonlinear_operator`:
 the call internally does `MOI.set(model, UserDefinedArrayOperator(name; arity), f)`.
-The returned operator can be called with `AbstractJuMPArray` arguments to
-build a `GenericArrayExpr` (array result) or `JuMP.GenericNonlinearExpr`
-(scalar result). The output shape is determined by [`infer_sizes`](@ref).
+Use `op(x, y)` to apply the rule to whole arguments or `op.(x, y)` to
+broadcast the scalar rule. The output shape of an ordinary call is determined
+by [`infer_sizes`](@ref). For a unary dotted call, ArrayDiff uses ForwardDiff
+if the function has no scalar `rrule`.
 """
 function add_operator(
     model::Model,
@@ -220,40 +226,79 @@ function add_operator(
     name::Symbol = Symbol(f),
 )
     MOI.set(model, UserDefinedArrayOperator(name; arity), f)
-    return JuMP.NonlinearOperator(f, name)
+    return JuMP.NonlinearOperator(_ChainRulesOperator(f, arity), name)
 end
 
-function _build_user_op_expr(op::JuMP.NonlinearOperator, V::Type, args::Tuple)
-    shapes = map(size, args)
-    out_sz = infer_sizes(op.func, shapes...)
+function (op::_ChainRulesOperator)(args...)
+    return _operator_function(op, length(args))(args...)
+end
+
+function _build_user_op_expr(op, V, args; broadcasted = false)
+    f = _operator_function(op.func, length(args))
+    shapes = map(x -> size(Base.broadcastable(x)), args)
+    out_sz =
+        broadcasted ? infer_sizes(Base.broadcasted, f, shapes...) :
+        infer_sizes(f, shapes...)
     if isempty(out_sz)
-        return JuMP.GenericNonlinearExpr{V}(op.head, Any[args...])
+        head = broadcasted ? Symbol(".", op.head) : op.head
+        return JuMP.GenericNonlinearExpr{V}(head, Any[args...])
     end
     return GenericArrayExpr{V,length(out_sz)}(
         op.head,
         Any[args...],
-        out_sz,
-        false,
+        Tuple(out_sz),
+        broadcasted,
     )
 end
 
-function (op::JuMP.NonlinearOperator)(x::AbstractJuMPArray)
-    V = JuMP.variable_ref_type(x)
-    return _build_user_op_expr(op, V, (x,))
+function (op::JuMP.NonlinearOperator)(x::AbstractJuMPArray, args...)
+    return _build_user_op_expr(op, JuMP.variable_ref_type(x), (x, args...))
 end
 
-function (op::JuMP.NonlinearOperator)(
-    x::AbstractJuMPArray,
-    y::Union{Real,AbstractArray{<:Real},AbstractJuMPArray},
-)
-    V = JuMP.variable_ref_type(x)
-    return _build_user_op_expr(op, V, (x, y))
-end
+const _ConstantOrScalar =
+    Union{Real,AbstractArray{<:Real},JuMP.AbstractJuMPScalar}
 
 function (op::JuMP.NonlinearOperator)(
-    x::Union{Real,AbstractArray{<:Real}},
+    x::_ConstantOrScalar,
     y::AbstractJuMPArray,
+    args...,
 )
-    V = JuMP.variable_ref_type(y)
-    return _build_user_op_expr(op, V, (x, y))
+    return _build_user_op_expr(op, JuMP.variable_ref_type(y), (x, y, args...))
+end
+
+const _RegisteredJuMPOperator = JuMP.NonlinearOperator{<:_ChainRulesOperator}
+
+function _registered_call(op, args, broadcasted)
+    i = findfirst(
+        x -> x isa Union{AbstractJuMPArray,JuMP.AbstractJuMPScalar},
+        args,
+    )
+    if i === nothing
+        if broadcasted
+            return Base.broadcasted((xs...) -> op(xs...), args...)
+        end
+        return op.func(args...)
+    end
+    return _build_user_op_expr(
+        op,
+        JuMP.variable_ref_type(args[i]),
+        args;
+        broadcasted,
+    )
+end
+
+function (op::_RegisteredJuMPOperator)(x::_ConstantOrScalar)
+    return _registered_call(op, (x,), false)
+end
+
+function (op::_RegisteredJuMPOperator)(
+    x::_ConstantOrScalar,
+    y::_ConstantOrScalar,
+    args...,
+)
+    return _registered_call(op, (x, y, args...), false)
+end
+
+function Base.broadcasted(op::_RegisteredJuMPOperator, args...)
+    return _registered_call(op, args, true)
 end
