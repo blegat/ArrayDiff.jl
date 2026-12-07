@@ -864,6 +864,79 @@ function ChainRulesCore.rrule(::typeof(weighted_sum), w::Real, unused::Real, x)
     return weighted_sum(w, unused, x), pullback
 end
 
+# Only an frule is available. The same registration accepts whole arrays
+# or scalar elements of a broadcast, and the pullback is never required.
+const scale_shift_calls = Ref(0)
+scale_shift(a, x) = a .* x .+ a
+function ChainRulesCore.frule((_, da, dx), ::typeof(scale_shift), a, x)
+    scale_shift_calls[] += 1
+    dy = ChainRulesCore.@thunk da .* (x .+ 1) .+ a .* dx
+    return scale_shift(a, x), dy
+end
+
+function test_chainrules_forward_products()
+    model = Model()
+    @variable(model, a)
+    @variable(model, x[1:3], container = ArrayDiff.ArrayOfVariables)
+    mode = ArrayDiff.Mode()
+    ad = ArrayDiff.model(mode)
+    scale = ArrayDiff.add_operator(ad, 2, scale_shift; name = :scale)
+    pairs = ArrayDiff.add_operator(ad, 1, pair_products)
+    total = ArrayDiff.add_operator(ad, 3, weighted_sum)
+    result = pairs(scale.(a, scale(a, x)))
+    ArrayDiff.set_residual!(ad, JuMP.moi_function(result))
+    ArrayDiff.add_constraint(
+        ad,
+        JuMP.moi_function(total(a, a, result)),
+        MOI.LessThan(0.0),
+    )
+    ev = ArrayDiff.Evaluator(ad, mode, index.(all_variables(model)))
+    MOI.initialize(ev, [:JacVec])
+    X = [2.0, -1.0, 0.5, 3.0]
+    for v in ([1.0, 0.5, -2.0, 3.0], [0.0, 2.0, -1.0, 0.5])
+        a0, x0 = X[1], X[2:end]
+        da, dx = v[1], v[2:end]
+        z = a0^2 .* (x0 .+ 1) .+ a0
+        dz = da .* (2a0 .* (x0 .+ 1) .+ 1) .+ a0^2 .* dx
+        expected = [dz[1]*z[2] + z[1]*dz[2], dz[2]*z[3] + z[2]*dz[3]]
+        scale_shift_calls[] = 0
+        @test ArrayDiff.eval_residual_jprod!(ev, zeros(2), X, v) == expected
+        @test scale_shift_calls[] == 1 + length(x0)
+        product = zeros(1)
+        MOI.eval_constraint_jacobian_product(ev, product, X, v)
+        @test only(product) == da * sum(pair_products(z)) + a0 * sum(expected)
+    end
+    return
+end
+
+sign_pair(x::AbstractVector) = sign.(x[1:2])
+sign_pair(x::Real) = sign(x)
+function ChainRulesCore.frule(::Tuple, ::typeof(sign_pair), x)
+    return sign_pair(x), ChainRulesCore.ZeroTangent()
+end
+
+function test_chainrules_unary_pushforward()
+    model = Model()
+    @variable(model, x[1:3], container = ArrayDiff.ArrayOfVariables)
+    mode = ArrayDiff.Mode{Vector{Float32}}()
+    ad = ArrayDiff.model(mode)
+    op = ArrayDiff.add_operator(ad, 1, sign_pair)
+    relu = ArrayDiff.add_operator(ad, 1, my_relu)
+    X, v = Float32[-2, 1, 3], Float32[3, -4, 7]
+    for (expr, expected) in (
+        (op(x), zeros(Float32, 2)),
+        (op.(x), zeros(Float32, 3)),
+        (relu.(x), Float32[0, -4, 7]),
+    )
+        ArrayDiff.set_residual!(ad, JuMP.moi_function(expr))
+        ev = ArrayDiff.Evaluator(ad, mode, index.(all_variables(model)))
+        MOI.initialize(ev, [:JacVec])
+        @test ArrayDiff.eval_residual_jprod!(ev, similar(expected), X, v) ==
+              expected
+    end
+    return
+end
+
 function test_chainrules_whole_array()
     model = Model()
     @variable(model, x[1:3], container = ArrayDiff.ArrayOfVariables)
@@ -922,6 +995,9 @@ function test_chainrules_broadcast_singletons()
         @test ArrayDiff.eval_residual!(evaluator, zeros(6), X) ==
               vec(W .* P .^ 2)
         g = ArrayDiff.eval_residual_jtprod!(evaluator, zeros(6), X, vec(Δ))
+        v = [1.0, -2.0, 4.0, -1.0, 0.5, 3.0]
+        jv = ArrayDiff.eval_residual_jprod!(evaluator, zeros(6), X, v)
+        @test LinearAlgebra.dot(jv, vec(Δ)) ≈ LinearAlgebra.dot(v, g)
         dP = 2W .* P .* Δ
         @test g == [
             vec(sum(dP .* V; dims = 2));
@@ -972,6 +1048,9 @@ function test_chainrules_empty_broadcast_and_scalar_fallback()
     evaluator = ArrayDiff.Evaluator(ad, mode, [index(x)])
     MOI.initialize(evaluator, [:Grad, :JacVec])
     @test ArrayDiff.eval_residual!(evaluator, Float64[], [3.0]) == Float64[]
+    @test isempty(
+        ArrayDiff.eval_residual_jprod!(evaluator, Float64[], [3.0], [1.0]),
+    )
     @test ArrayDiff.eval_residual_jtprod!(evaluator, [NaN], [3.0], Float64[]) ==
           [0.0]
     for v in (-3.0, 3.0)
@@ -1025,6 +1104,17 @@ function test_chainrules_mixed_registration()
     g = zeros(2)
     MOI.eval_objective_gradient(evaluator, g, X)
     @test g == [26, 2]
+    ArrayDiff.set_residual!(
+        ad,
+        :(plus(
+            rule_square(double($x)),
+            minus(rule_product.($x, $y), shift($y)),
+        )),
+    )
+    evaluator = ArrayDiff.Evaluator(ad, ArrayDiff.Mode(), [x, y])
+    MOI.initialize(evaluator, [:JacVec])
+    @test ArrayDiff.eval_residual_jprod!(evaluator, zeros(1), X, [0.5, -2.0]) ==
+          [9]
     # The same symbol called with the wrong number of children must fail
     # before the tape tries to construct or evaluate the rule.
     ArrayDiff.set_objective(ad, :(rule_product($x, $y, $x)))

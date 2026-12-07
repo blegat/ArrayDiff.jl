@@ -33,17 +33,13 @@ function _reverse_mode(d::NLPEvaluator, x)
     # if we get a model that didn't add our new operators but had user-defined
     # operators, we will think that these are one of our new operators
     @assert :vect in d.data.operators.multivariate_operators
-    if d.last_x == x
+    if d.reverse_cache_valid && d.last_x == x
         # Fail fast if the primal solution has not changed since last call.
         return
     end
+    d.reverse_cache_valid = false
     # Phase I
-    for k in d.subexpression_order
-        _forward_eval(d.subexpressions[k], d, x)
-        # FIXME this assumes scalar output
-        d.subexpression_forward_values[k] =
-            d.subexpressions[k].forward_storage[1]
-    end
+    _forward_subexpressions!(d, d.subexpression_order, x)
     if d.objective !== nothing
         _forward_eval(something(d.objective).expr, d, x)
     end
@@ -64,9 +60,8 @@ function _reverse_mode(d::NLPEvaluator, x)
     # a NLPEvaluator at the start of a call to `JuMP.optimize!` and it passes in
     # the list of variables in the JuMP model to `.ordered_variables`.
     #
-    # During `MOI.initialize`, `.last_x` gets filled with `NaN` to match the
-    # length of `ordered_variables`, that is, the number of variables in the
-    # JuMP model.
+    # During `MOI.initialize`, the length of `.last_x` matches the number
+    # of variables in the JuMP model.
     #
     # However, if the model includes a bridge that adds new decision variables
     # then the total number of variables in the optimizer (in `x`) will be
@@ -82,6 +77,16 @@ function _reverse_mode(d::NLPEvaluator, x)
         resize!(d.last_x, length(x))
     end
     copyto!(d.last_x, x)
+    d.reverse_cache_valid = true
+    return
+end
+
+function _forward_subexpressions!(d, order, x, direction = nothing)
+    for k in order
+        f = d.subexpressions[k]
+        _forward_eval(f, d, x, direction)
+        d.subexpression_forward_values[k] = f.forward_storage[1]
+    end
     return
 end
 
@@ -107,6 +112,7 @@ function _forward_eval(
     f::_SubexpressionStorage,
     d::NLPEvaluator,
     x::AbstractVector{T},
+    direction = nothing,
 ) where {T}
     @assert length(f.forward_storage) >= _length(f.sizes)
     @assert length(f.partials_storage) >= _length(f.sizes)
@@ -116,6 +122,11 @@ function _forward_eval(
     # the tree.
     children_arr = SparseArrays.rowvals(f.adj)
     fill!(f.partials_storage, zero(T))
+    # A JVP can reuse the adjoint buffer for tangents throughout this sweep.
+    apply! = direction === nothing ? _forward! : _forward_jvp!
+    if direction !== nothing
+        fill!(f.reverse_storage, zero(T))
+    end
     for k in length(f.nodes):-1:1
         node = f.nodes[k]
         children = view(children_arr, SparseArrays.nzrange(f.adj, k))
@@ -123,6 +134,9 @@ function _forward_eval(
         j = last(_storage_range(f.sizes, k))
         if node.type == NODE_VARIABLE
             f.forward_storage[j] = x[node.index]
+            if direction !== nothing
+                f.reverse_storage[j] = direction[node.index]
+            end
             # This should never happen, because we will have replaced these by now.
             # elseif node.type == Nonlinear.NODE_MOI_VARIABLE
             #     f.forward_storage[k] = x[node.index]
@@ -134,33 +148,41 @@ function _forward_eval(
             # for matrix variables from `ArrayOfContiguousVariables{2}`.
             tape_range = _storage_range(f.sizes, k)
             len = length(tape_range)
-            copyto!(
-                view(f.forward_storage, tape_range),
-                view(x, (node.index):(node.index+len-1)),
-            )
+            input_range = node.index:(node.index+len-1)
+            copyto!(view(f.forward_storage, tape_range), view(x, input_range))
+            if direction !== nothing
+                copyto!(
+                    view(f.reverse_storage, tape_range),
+                    view(direction, input_range),
+                )
+            end
         elseif node.type == NODE_VALUE_BLOCK
             # Pre-loaded into `forward_storage` at construction.
         elseif node.type == NODE_SUBEXPRESSION
             f.forward_storage[j] = d.subexpression_forward_values[node.index]
+            if direction !== nothing
+                f.reverse_storage[j] =
+                    d.subexpressions[node.index].reverse_storage[1]
+            end
         elseif node.type == NODE_PARAMETER
             f.forward_storage[j] = d.data.parameters[node.index]
         elseif node.type == NODE_CALL_MULTIVARIATE
             if node.index <= operators.multivariate_user_operator_start
                 _dispatch_multivariate(node.index) do op
-                    return _forward!(op, f, k, children)
+                    return apply!(op, f, k, children)
                 end
             else
                 op = _registered_multivariate(operators, node.index)
-                _forward_registered!(op, f, d, k, children, false)
+                apply!(op, f, d, k, children, false)
             end
         elseif node.type == NODE_CALL_MULTIVARIATE_BROADCASTED
             if node.index <= operators.multivariate_user_operator_start
                 _dispatch_multivariate(node.index) do op
-                    return _forward!(Base.broadcasted, op, f, k, children)
+                    return apply!(Base.broadcasted, op, f, k, children)
                 end
             else
                 op = _registered_multivariate(operators, node.index)
-                _forward_registered!(op, f, d, k, children, true)
+                apply!(op, f, d, k, children, true)
             end
         elseif node.type == NODE_CALL_UNIVARIATE ||
                node.type == NODE_CALL_UNIVARIATE_BROADCASTED
@@ -169,13 +191,13 @@ function _forward_eval(
             if node.index <= operators.univariate_user_operator_start
                 _dispatch_univariate(node.index) do op
                     if dotted
-                        return _forward!(Base.broadcasted, op, f, k, child)
+                        return apply!(Base.broadcasted, op, f, k, child)
                     end
-                    return _forward!(op, f, k, child)
+                    return apply!(op, f, k, child)
                 end
             else
                 op = _registered_univariate(operators, node.index)
-                _forward_registered!(op, f, d, k, children, dotted)
+                apply!(op, f, d, k, children, dotted)
             end
         elseif node.type == NODE_COMPARISON
             _dispatch_comparison(node.index) do op
@@ -193,7 +215,7 @@ function _forward_eval(
     return
 end
 
-function _forward_registered!(
+function _forward!(
     operator::Nonlinear._MultivariateOperator,
     f,
     d,
@@ -224,14 +246,7 @@ function _forward_registered!(
     return
 end
 
-function _forward_registered!(
-    operator::_UnivariateOperator,
-    f,
-    d,
-    k,
-    children,
-    dotted,
-)
+function _forward!(operator::_UnivariateOperator, f, d, k, children, dotted)
     child = only(children)
     for j in _eachindex(f.sizes, k)
         x = @j f.forward_storage[child]
@@ -251,18 +266,15 @@ _rule_argument(x) = x
 # Copy the single value to the host for rules taking a scalar on a device tape.
 _rule_argument(x::AbstractArray{T,0}) where {T} = Array(x)[]
 
-function _forward_registered!(
-    operator::_ChainRulesOperator,
-    tape,
-    d,
-    k,
-    children,
-    dotted,
-)
-    out = _node_view(tape.forward_storage, tape.sizes, k)
-    args = map(Tuple(children)) do child
-        return _rule_argument(_node_view(tape.forward_storage, tape.sizes, child))
+function _rule_arguments(storage, sizes, children)
+    return map(Tuple(children)) do child
+        return _rule_argument(_node_view(storage, sizes, child))
     end
+end
+
+function _forward!(operator::_ChainRulesOperator, tape, d, k, children, dotted)
+    out = _node_view(tape.forward_storage, tape.sizes, k)
+    args = _rule_arguments(tape.forward_storage, tape.sizes, children)
     tape.chainrules_pullbacks[k] = if dotted
         _forward_rrule!(Base.broadcasted, operator.f, out, args...)
     else
@@ -283,8 +295,7 @@ function _require_rrule(f, args, rule)
     return rule
 end
 
-function _forward_rrule!(f, out, args...)
-    y, pullback = _require_rrule(f, args, ChainRulesCore.rrule(f, args...))
+function _write_primal!(out, f, y)
     if size(y) != size(out)
         throw(
             DimensionMismatch(
@@ -293,6 +304,12 @@ function _forward_rrule!(f, out, args...)
         )
     end
     out .= y
+    return
+end
+
+function _forward_rrule!(f, out, args...)
+    y, pullback = _require_rrule(f, args, ChainRulesCore.rrule(f, args...))
+    _write_primal!(out, f, y)
     return pullback
 end
 
@@ -373,7 +390,7 @@ end
 Reverse-mode evaluation of an expression tree given in `f`.
 
  * This function assumes `f.partials_storage` is already updated.
- * This function assumes that `f.reverse_storage` has been initialized with 0.0.
+ * The root is seeded with ones unless a seed vector is supplied.
 """
 function _reverse_eval(
     f::_SubexpressionStorage{T},
@@ -423,6 +440,11 @@ function _reverse_eval(
                 end
             else
                 _reverse_registered!(f, k, children)
+            end
+        elseif node.type == NODE_COMPARISON || node.type == NODE_LOGIC
+            # A preceding JVP may have left input tangents in these slots.
+            for child in children
+                fill!(_view_linear(f.reverse_storage, f.sizes, child), zero(T))
             end
         end
     end

@@ -911,6 +911,83 @@ function test_mode_storage_and_coloring()
     return
 end
 
+function test_array_jacobian_products()
+    mode = ArrayDiff.Mode()
+    x = MOI.VariableIndex.(1:4)
+    a, b = x
+    A = ArrayDiff.ArrayOfContiguousVariables{2}(0, (2, 2))
+    col = :([2.0, -0.5])
+    row = :([1.0 2.0])
+    # Check the two public products against each other and an independent
+    # directional finite difference. Use nonsymmetric matrices and seeds.
+    for expr in (
+        :($A * $A),
+        :(($A .+ $col) .* ($row .- $A) ./ ($A .+ 0.5)),
+        :(tanh.($A .^ 2) .+ sin.($A .^ 3) .- $A .^ 1),
+        ArrayDiff.ArrayNonlinearFunction(
+            :sum_dims,
+            Any[A, [1.0]],
+            (1, 2),
+            false,
+        ),
+        :([dot([$a, $b], [$b, $a]) norm([$a, $b]); sum($A) atan($a, $b)]),
+        :(hcat([$a, $b], [$b, $a])),
+    )
+        model = ArrayDiff.model(mode)
+        ArrayDiff.set_residual!(model, expr)
+        ev = ArrayDiff.Evaluator(model, mode, x)
+        MOI.initialize(ev, [:JacVec])
+        X = [0.2, 0.7, 1.0, -0.1]
+        v = [0.4, -0.5, 0.3, 0.6]
+        m = ArrayDiff.residual_dimension(ev)
+        jv = ArrayDiff.eval_residual_jprod!(ev, zeros(m), X, v)
+        h = 1e-6
+        plus = ArrayDiff.eval_residual!(ev, zeros(m), X .+ h .* v)
+        minus = ArrayDiff.eval_residual!(ev, zeros(m), X .- h .* v)
+        @test jv ≈ (plus - minus) / (2h)
+        w = [(-1.0)^i * i for i in 1:m]
+        jtw = ArrayDiff.eval_residual_jtprod!(ev, zeros(4), X, w)
+        @test LinearAlgebra.dot(w, jv) ≈ LinearAlgebra.dot(jtw, v)
+    end
+    return
+end
+
+function test_constraint_jvp_cache_and_branches()
+    model = ArrayDiff.Model()
+    x, y = MOI.VariableIndex.(1:2)
+    p = ArrayDiff.add_parameter(model, 3.0)
+    e = ArrayDiff.add_expression(model, :($p * $x^2))
+    ArrayDiff.set_objective(model, :($e * $y))
+    ArrayDiff.add_constraint(
+        model,
+        :(ifelse($x < 0 && $y > 0, $e, sqrt($x))),
+        MOI.LessThan(1.0),
+    )
+    ArrayDiff.add_constraint(
+        model,
+        :(ifelse($x > 0 || $y < 0, $y, $e)),
+        MOI.LessThan(1.0),
+    )
+    ArrayDiff.set_residual!(model, :([$e, $x^2]))
+    ev = ArrayDiff.Evaluator(model, ArrayDiff.Mode(), [x, y])
+    MOI.initialize(ev, [:Grad, :JacVec])
+    X, v = [-2.0, 1.0], [0.5, -0.25]
+    g, jv = zeros(2), zeros(2)
+    MOI.eval_objective_gradient(ev, g, X)
+    @test g == [-12, 12]
+    MOI.eval_constraint_jacobian_product(ev, jv, X, v)
+    @test jv == [-6, -6]
+    for Z in (X, [2.0, 1.0])
+        ArrayDiff.eval_residual_jprod!(ev, jv, Z, v)
+        @test jv == [3Z[1], Z[1]]
+        MOI.eval_objective_gradient(ev, g, X)
+        @test g == [-12, 12]
+        MOI.eval_constraint_jacobian_transpose_product(ev, g, X, v)
+        @test g == [-3, 0]
+    end
+    return
+end
+
 function test_residual_with_subexpression()
     # Residual references a subexpression `e = x1 * x2`, so the evaluator's
     # subexpression-iteration loops in `_forward_pass_residual!` and
@@ -941,23 +1018,11 @@ function test_residual_with_subexpression()
     v_e1 = [1.0, 0.0]
     ArrayDiff.eval_residual_jprod!(evaluator, Jv, x, v_e1)
     @test Jv == [5.0, -4.0]
-    # `eval_residual_jprod!` is not allocation-free: it allocates `seed` and
-    # `row` on every call (see `src/mathoptinterface_api.jl`).
-    @test_broken 0 == @allocated ArrayDiff.eval_residual_jprod!(
-        evaluator,
-        Jv,
-        x,
-        v_e1,
-    )
+    @test 0 == @allocated ArrayDiff.eval_residual_jprod!(evaluator, Jv, x, v_e1)
     v_e2 = [0.0, 1.0]
     ArrayDiff.eval_residual_jprod!(evaluator, Jv, x, v_e2)
     @test Jv == [3.0, -2.0]
-    @test_broken 0 == @allocated ArrayDiff.eval_residual_jprod!(
-        evaluator,
-        Jv,
-        x,
-        v_e2,
-    )
+    @test 0 == @allocated ArrayDiff.eval_residual_jprod!(evaluator, Jv, x, v_e2)
     return
 end
 

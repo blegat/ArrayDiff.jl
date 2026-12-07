@@ -216,8 +216,10 @@ Register `f` as a user-defined array operator on `model` and return a
 the call internally does `MOI.set(model, UserDefinedArrayOperator(name; arity), f)`.
 Use `op(x, y)` to apply the rule to whole arguments or `op.(x, y)` to
 broadcast the scalar rule. The output shape of an ordinary call is determined
-by [`infer_sizes`](@ref). For a unary dotted call, ArrayDiff uses ForwardDiff
-if the function has no scalar `rrule`.
+by [`infer_sizes`](@ref). Define `ChainRulesCore.frule` to compute a
+Jacobian-vector product directly. With only an `rrule`, ArrayDiff applies the
+pullback once per output component of that operator. Unary dotted calls also
+support a ForwardDiff fallback.
 """
 function add_operator(
     model::Model,

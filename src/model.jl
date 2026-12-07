@@ -104,7 +104,8 @@ end
 Register `f` under `op` for calls with `arity` arguments. Ordinary calls use
 `ChainRulesCore.rrule(f, args...)` on the whole arguments. Dotted calls use
 the scalar rule elementwise and sum cotangents over broadcast dimensions.
-Unary dotted calls fall back to ForwardDiff when no scalar rule is defined.
+Forward products use `ChainRulesCore.frule` when available. Unary dotted
+calls fall back to ForwardDiff without a scalar rule.
 """
 function register_chainrules_operator(
     registry::OperatorRegistry,

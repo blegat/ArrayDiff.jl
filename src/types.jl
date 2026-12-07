@@ -331,6 +331,7 @@ mutable struct NLPEvaluator{
     constraints::Vector{_FunctionStorage{T,S,R}}
     subexpressions::Vector{_SubexpressionStorage{T,S}}
     subexpression_order::Vector{Int}
+    constraint_subexpression_order::Vector{Int}
     # Storage for the subexpressions in reverse-mode automatic differentiation.
     subexpression_forward_values::Vector{T}
     subexpression_reverse_values::Vector{T}
@@ -342,6 +343,7 @@ mutable struct NLPEvaluator{
     # otherwise the gradient hot path would do a full D2H + H2D round-trip
     # of `x` on every call when the AD tape is on a `CuVector`.
     last_x::S
+    reverse_cache_valid::Bool
 
     # Temporary storage for computing Jacobians. This is also used as temporary
     # storage for the input of multivariate functions.
