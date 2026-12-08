@@ -65,11 +65,9 @@ function MOI.initialize(
     d.user_output_buffer = zeros(T, largest_user_input_dimension)
     d.jac_storage = zeros(T, max(N, largest_user_input_dimension))
     d.constraints = _FunctionStorage{T,S,R}[]
-    # Allocate `last_x` on the same device as the AD tape (S = Vector for the
-    # CPU path, S = CuVector for GPU). Filling with NaN forces the
-    # short-circuit check `last_x == x` to take the recompute branch on the
-    # first call.
-    d.last_x = fill!(S(undef, N), T(NaN))
+    # Keep the cached input on the same device as the tape.
+    d.last_x = S(undef, N)
+    d.reverse_cache_valid = false
     d.want_hess = :Hess in requested_features
     want_hess_storage = (:HessVec in requested_features) || d.want_hess
     coloring_storage = MOI.Nonlinear.ReverseAD.Coloring.IndexedSet(N)
@@ -215,6 +213,12 @@ function MOI.initialize(
         max_expr_length = max(max_expr_length, length(expr.nodes))
         max_chunk = max(max_chunk, size(d.constraints[end].seed_matrix, 2))
     end
+    constraint_dependencies = BitSet()
+    for con in d.constraints
+        union!(constraint_dependencies, con.dependent_subexpressions)
+    end
+    d.constraint_subexpression_order =
+        filter(in(constraint_dependencies), d.subexpression_order)
     max_chunk = min(max_chunk, MAX_CHUNK)
     max_expr_with_sub_length = max(max_expr_with_sub_length, max_expr_length)
     if d.want_hess || want_hess_storage
@@ -276,24 +280,21 @@ function MOI.eval_constraint(d::NLPEvaluator, g, x)
 end
 
 # Forward-evaluate subexpressions and the residual at `x`.
-function _forward_pass_residual!(d::NLPEvaluator, x)
-    for k in d.subexpression_order
-        _forward_eval(d.subexpressions[k], d, x)
-        # FIXME this assumes scalar output
-        d.subexpression_forward_values[k] =
-            d.subexpressions[k].forward_storage[1]
+function _forward_pass_residual!(d::NLPEvaluator, x, direction = nothing)
+    res = something(d.residual)
+    if !isempty(res.dependent_subexpressions)
+        d.reverse_cache_valid = false
     end
-    _forward_eval(something(d.residual).expr, d, x)
-    return
+    _forward_subexpressions!(d, res.dependent_subexpressions, x, direction)
+    _forward_eval(res.expr, d, x, direction)
+    return res
 end
 
-# Read the residual values from forward storage into `F`.
-function _read_residual!(F::AbstractVector, d::NLPEvaluator)
-    res = something(d.residual)
-    range = _storage_range(res.expr.sizes, 1)
-    @assert length(F) == length(range)
-    copyto!(view(F, eachindex(range)), view(res.expr.forward_storage, range))
-    return
+function _read_residual!(out, storage, sizes)
+    range = _storage_range(sizes, 1)
+    @assert length(out) == length(range)
+    copyto!(view(out, eachindex(range)), view(storage, range))
+    return out
 end
 
 """
@@ -303,9 +304,8 @@ Forward-evaluate the residual at `x` and write the values into `F`.
 """
 function eval_residual!(d::NLPEvaluator, F::AbstractVector, x::AbstractVector)
     @assert !isnothing(d.residual)
-    _forward_pass_residual!(d, x)
-    _read_residual!(F, d)
-    return F
+    f = _forward_pass_residual!(d, x).expr
+    return _read_residual!(F, f.forward_storage, f.sizes)
 end
 
 """
@@ -321,9 +321,8 @@ function eval_residual_jtprod!(
     v::AbstractVector,
 )
     @assert !isnothing(d.residual)
-    res = something(d.residual)
-    _forward_pass_residual!(d, x)
-    for k in d.subexpression_order
+    res = _forward_pass_residual!(d, x)
+    for k in res.dependent_subexpressions
         _reverse_eval(d.subexpressions[k])
     end
     _reverse_eval(res.expr, v)
@@ -344,9 +343,8 @@ end
 """
     eval_residual_jprod!(d::NLPEvaluator, Jv, x, v)
 
-Compute `J(x) * v` for the residual `F`. ArrayDiff doesn't yet have a
-forward-mode JVP, so this materializes the Jacobian via `nresid` reverse-mode
-passes (each with a unit-basis seed) and then takes `J * v`.
+Compute `J(x) * v` in one forward sweep of the residual tape. Registered
+operators may supply their directional derivative with `ChainRulesCore.frule`.
 """
 function eval_residual_jprod!(
     d::NLPEvaluator,
@@ -354,29 +352,8 @@ function eval_residual_jprod!(
     x::AbstractVector,
     v::AbstractVector,
 )
-    @assert !isnothing(d.residual)
-    res = something(d.residual)
-    nresid = residual_dimension(d)
-    _forward_pass_residual!(d, x)
-    for k in d.subexpression_order
-        _reverse_eval(d.subexpressions[k])
-    end
-    seed = zeros(Float64, nresid)
-    row = zeros(Float64, length(v))
-    fill!(Jv, 0.0)
-    for i in 1:nresid
-        fill!(seed, 0.0)
-        seed[i] = 1.0
-        _reverse_eval(res.expr, seed)
-        fill!(row, 0.0)
-        _extract_reverse_pass(row, d, res)
-        s = 0.0
-        for j in eachindex(v)
-            s += row[j] * v[j]
-        end
-        Jv[i] = s
-    end
-    return Jv
+    f = _forward_pass_residual!(d, x, v).expr
+    return _read_residual!(Jv, f.reverse_storage, f.sizes)
 end
 
 function MOI.jacobian_structure(d::NLPEvaluator)
@@ -423,16 +400,11 @@ function MOI.eval_constraint_jacobian(d::NLPEvaluator, J, x)
 end
 
 function MOI.eval_constraint_jacobian_product(d::NLPEvaluator, y, x, w)
-    _reverse_mode(d, x)
-    fill!(y, 0.0)
-    for (row, expr) in enumerate(d.constraints)
-        for col in expr.grad_sparsity
-            d.jac_storage[col] = 0.0
-        end
-        _extract_reverse_pass(d.jac_storage, d, expr)
-        for col in expr.grad_sparsity
-            y[row] += d.jac_storage[col] * w[col]
-        end
+    d.reverse_cache_valid = false
+    _forward_subexpressions!(d, d.constraint_subexpression_order, x, w)
+    for (row, con) in enumerate(d.constraints)
+        _forward_eval(con.expr, d, x, w)
+        y[row] = con.expr.reverse_storage[1]
     end
     return
 end

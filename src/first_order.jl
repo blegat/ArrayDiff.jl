@@ -279,13 +279,14 @@ function _forward!(
     f,
     k,
     children::AbstractVector,
+    storage = f.forward_storage,
 )
-    T = eltype(f.forward_storage)
+    T = eltype(storage)
     for j in _eachindex(f.sizes, k)
         ix = children[j]
         @s f.partials_storage[ix] = one(T)
-        val = @s f.forward_storage[ix]
-        @j f.forward_storage[k] = val
+        val = @s storage[ix]
+        @j storage[k] = val
     end
     return
 end
@@ -319,20 +320,26 @@ function _forward!(::typeof(LinearAlgebra.dot), f, k, children::AbstractVector)
     return
 end
 
-function _forward!(::typeof(hcat), f, k, children::AbstractVector)
-    T = eltype(f.forward_storage)
+function _forward!(
+    ::typeof(hcat),
+    f,
+    k,
+    children::AbstractVector,
+    storage = f.forward_storage,
+)
+    T = eltype(storage)
     ix1, ix2 = children
     nb_cols1 = f.sizes.ndims[ix1] <= 1 ? 1 : _size(f.sizes, ix1, 2)
     col_size = f.sizes.ndims[ix1] == 0 ? 1 : _size(f.sizes, k, 1)
     for j in _eachindex(f.sizes, ix1)
         @j f.partials_storage[ix1] = one(T)
-        val = @j f.forward_storage[ix1]
-        @j f.forward_storage[k] = val
+        val = @j storage[ix1]
+        @j storage[k] = val
     end
     for j in _eachindex(f.sizes, ix2)
         @j f.partials_storage[ix2] = one(T)
-        val = @j f.forward_storage[ix2]
-        _setindex!(f.forward_storage, val, f.sizes, k, j + nb_cols1 * col_size)
+        val = @j storage[ix2]
+        _setindex!(storage, val, f.sizes, k, j + nb_cols1 * col_size)
     end
     return
 end
@@ -353,17 +360,23 @@ function _reverse!(::typeof(hcat), f, k, children::AbstractVector)
     return
 end
 
-function _forward!(::typeof(vcat), f, k, children::AbstractVector)
-    T = eltype(f.forward_storage)
+function _forward!(
+    ::typeof(vcat),
+    f,
+    k,
+    children::AbstractVector,
+    storage = f.forward_storage,
+)
+    T = eltype(storage)
     ix1, ix2 = children
     nb_rows1 = f.sizes.ndims[ix1] <= 1 ? 1 : _size(f.sizes, ix1, 1)
     nb_rows2 = f.sizes.ndims[ix2] <= 1 ? 1 : _size(f.sizes, ix2, 1)
     nb_rows = nb_rows1 + nb_rows2
     for j in _eachindex(f.sizes, ix1)
         @j f.partials_storage[ix1] = one(T)
-        val = @j f.forward_storage[ix1]
+        val = @j storage[ix1]
         _setindex!(
-            f.forward_storage,
+            storage,
             val,
             f.sizes,
             k,
@@ -372,9 +385,9 @@ function _forward!(::typeof(vcat), f, k, children::AbstractVector)
     end
     for j in _eachindex(f.sizes, ix2)
         @j f.partials_storage[ix2] = one(T)
-        val = @j f.forward_storage[ix2]
+        val = @j storage[ix2]
         _setindex!(
-            f.forward_storage,
+            storage,
             val,
             f.sizes,
             k,
@@ -442,12 +455,18 @@ function _reverse!(
     return
 end
 
-function _forward!(::typeof(sum), f, k, children::AbstractVector)
-    T = eltype(f.forward_storage)
+function _forward!(
+    ::typeof(sum),
+    f,
+    k,
+    children::AbstractVector,
+    storage = f.forward_storage,
+)
+    T = eltype(storage)
     ix = only(children)
-    inp = _view_linear(f.forward_storage, f.sizes, ix)
+    inp = _view_linear(storage, f.sizes, ix)
     fill!(_view_linear(f.partials_storage, f.sizes, ix), one(T))
-    @s f.forward_storage[k] = sum(inp)
+    @s storage[k] = sum(inp)
     return
 end
 
@@ -459,11 +478,17 @@ function _reverse!(::typeof(sum), f, k, children::AbstractVector)
     return
 end
 
-function _forward!(::typeof(_sum_dims_op), f, k, children::AbstractVector)
+function _forward!(
+    ::typeof(_sum_dims_op),
+    f,
+    k,
+    children::AbstractVector,
+    storage = f.forward_storage,
+)
     @assert length(children) == 2 "`sum_dims` expects (array, dims_vector)"
     arr_ix, dims_ix = children
     @assert f.nodes[dims_ix].type == NODE_VALUE_BLOCK
-    _reshape_call(f.forward_storage, f.sizes, (k, arr_ix), sum!)
+    _reshape_call(storage, f.sizes, (k, arr_ix), sum!)
     return
 end
 
@@ -491,10 +516,11 @@ function _forward!(
     f,
     k,
     children::AbstractVector,
+    storage = f.forward_storage,
 )
     @assert length(children) == 2
     lhs, rhs = children
-    _reshape_call(f.forward_storage, f.sizes, (k, lhs, rhs), broadcast!, (op,))
+    _reshape_call(storage, f.sizes, (k, lhs, rhs), broadcast!, (op,))
     return
 end
 
@@ -642,25 +668,24 @@ function _reverse!(
     k,
     children::AbstractVector,
 )
-    @assert length(children) == 2
     lhs, rhs = children
-    @assert f.sizes.ndims[rhs] == 0 "Broadcasted ^ requires scalar exponent"
-    @assert f.nodes[rhs].type == NODE_VALUE
+    parent = _view_linear(f.reverse_storage, f.sizes, k)
+    child = _view_linear(f.reverse_storage, f.sizes, lhs)
+    return _apply_power_derivative!(child, parent, f, lhs, rhs)
+end
+
+# The elementwise power has the same diagonal Jacobian in both directions.
+function _apply_power_derivative!(out, seed, f, lhs, rhs)
     exponent = f.const_values[f.nodes[rhs].index]
-    rev_parent = _view_linear(f.reverse_storage, f.sizes, k)
-    rev_child = _view_linear(f.reverse_storage, f.sizes, lhs)
     if exponent == 2
         child = _view_linear(f.forward_storage, f.sizes, lhs)
-        rev_child .= 2 .* child .* rev_parent
+        out .= 2 .* child .* seed
     elseif exponent == 1
-        rev_child .= rev_parent
+        out .= seed
     else
         partial = _view_linear(f.partials_storage, f.sizes, lhs)
-        rev_child .= ifelse.(
-            (rev_parent .== 0) .& .!isfinite.(partial),
-            rev_parent,
-            rev_parent .* partial,
-        )
+        out .=
+            ifelse.((seed .== 0) .& .!isfinite.(partial), seed, seed .* partial)
     end
     return
 end
