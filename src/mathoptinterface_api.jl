@@ -305,6 +305,10 @@ Forward-evaluate the residual at `x` and write the values into `F`.
 function eval_residual!(d::NLPEvaluator, F::AbstractVector, x::AbstractVector)
     @assert !isnothing(d.residual)
     f = _forward_pass_residual!(d, x).expr
+    if _is_object(f, 1)
+        @assert length(F) == length(f.primals[1])
+        return copyto!(F, vec(f.primals[1]))
+    end
     return _read_residual!(F, f.forward_storage, f.sizes)
 end
 
@@ -337,7 +341,7 @@ end
 Number of residual components (i.e. the length of the residual vector).
 """
 function residual_dimension(d::NLPEvaluator)
-    return length(_storage_range(something(d.residual).expr.sizes, 1))
+    return _length(something(d.residual).expr.sizes, 1)
 end
 
 """
@@ -353,6 +357,10 @@ function eval_residual_jprod!(
     v::AbstractVector,
 )
     f = _forward_pass_residual!(d, x, v).expr
+    if _is_object(f, 1)
+        @assert length(Jv) == _length(f.sizes, 1)
+        return fill!(Jv, zero(eltype(Jv)))
+    end
     return _read_residual!(Jv, f.reverse_storage, f.sizes)
 end
 

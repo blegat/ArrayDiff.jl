@@ -157,7 +157,7 @@ function _forward_eval(
                 )
             end
         elseif node.type == NODE_VALUE_BLOCK
-            # Pre-loaded into `forward_storage` at construction.
+            # Read directly from the constant pool.
         elseif node.type == NODE_SUBEXPRESSION
             f.forward_storage[j] = d.subexpression_forward_values[node.index]
             if direction !== nothing
@@ -258,23 +258,20 @@ function _forward!(operator::_UnivariateOperator, f, d, k, children, dotted)
 end
 
 # User rules receive Julia scalars and arrays in their original shapes.
-function _node_view(storage, sizes, k)
-    return reshape(_view_linear(storage, sizes, k), Tuple(_size(sizes, k)))
-end
-
 _rule_argument(x) = x
 # Copy the single value to the host for rules taking a scalar on a device tape.
 _rule_argument(x::AbstractArray{T,0}) where {T} = Array(x)[]
 
-function _rule_arguments(storage, sizes, children)
+function _rule_arguments(tape, children)
     return map(Tuple(children)) do child
-        return _rule_argument(_node_view(storage, sizes, child))
+        arg = tape.primals[child]
+        return _is_object(tape, child) ? arg : _rule_argument(arg)
     end
 end
 
 function _forward!(operator::_ChainRulesOperator, tape, d, k, children, dotted)
-    out = _node_view(tape.forward_storage, tape.sizes, k)
-    args = _rule_arguments(tape.forward_storage, tape.sizes, children)
+    out = tape.primals[k]
+    args = _rule_arguments(tape, children)
     tape.chainrules_pullbacks[k] = if dotted
         _forward_rrule!(Base.broadcasted, operator.f, out, args...)
     else
@@ -350,6 +347,9 @@ end
 function _write_cotangents!(pullback, seed, destinations)
     cots = Base.tail(pullback(_rule_argument(seed)))
     for (i, dest) in enumerate(destinations)
+        if dest === nothing
+            continue
+        end
         dest .= _tangent_value(cots[i], eltype(dest))
     end
     return
@@ -360,6 +360,9 @@ function _write_cotangents!(rule::_BroadcastPullback, seed, destinations)
         return Base.tail(pullback(Δ))
     end
     for (i, dest) in enumerate(destinations)
+        if dest === nothing
+            continue
+        end
         fill!(dest, zero(eltype(dest)))
         # Sum the contributions from all output indices sharing this input.
         Base.mapreducedim!(
@@ -377,10 +380,8 @@ function _reverse_registered!(tape, k, children)
     if pullback === nothing
         return _reverse_diagonal!(tape, k, children)
     end
-    seed = _node_view(tape.reverse_storage, tape.sizes, k)
-    destinations = map(Tuple(children)) do child
-        return _node_view(tape.reverse_storage, tape.sizes, child)
-    end
+    seed = tape.adjoints[k]
+    destinations = map(child -> tape.adjoints[child], Tuple(children))
     return _write_cotangents!(pullback, seed, destinations)
 end
 
@@ -402,6 +403,10 @@ function _reverse_eval(
     # children so a forward pass through nodes is a backwards pass through the
     # tree.
     children_arr = SparseArrays.rowvals(f.adj)
+    if _is_object(f, 1)
+        @assert seed === nothing || length(seed) == _length(f.sizes, 1)
+        return
+    end
     root_range = _storage_range(f.sizes, 1)
     if seed === nothing
         f.reverse_storage[root_range] .= one(T)
@@ -444,7 +449,12 @@ function _reverse_eval(
         elseif node.type == NODE_COMPARISON || node.type == NODE_LOGIC
             # A preceding JVP may have left input tangents in these slots.
             for child in children
-                fill!(_view_linear(f.reverse_storage, f.sizes, child), zero(T))
+                if !_is_object(f, child)
+                    fill!(
+                        _view_linear(f.reverse_storage, f.sizes, child),
+                        zero(T),
+                    )
+                end
             end
         end
     end

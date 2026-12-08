@@ -72,6 +72,20 @@ end
 function parse_expression(
     ::Model,
     expr::Expression,
+    x::AbstractArray{<:Real},
+    parent_index::Int,
+)
+    push!(expr.constants, x)
+    push!(
+        expr.nodes,
+        Node(NODE_VALUE_BLOCK, length(expr.constants), parent_index),
+    )
+    return
+end
+
+function parse_expression(
+    ::Model,
+    expr::Expression,
     x::ParameterIndex,
     parent_index::Int,
 )

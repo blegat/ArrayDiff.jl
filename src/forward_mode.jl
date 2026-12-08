@@ -24,6 +24,9 @@ end
 function _pushforward_diagonal!(f, k, children)
     out = _view_linear(f.reverse_storage, f.sizes, k)
     for child in children
+        if _is_object(f, child)
+            continue
+        end
         partial = _view_linear(f.partials_storage, f.sizes, child)
         dx = _view_linear(f.reverse_storage, f.sizes, child)
         out .+= _directional_term.(partial, dx)
@@ -61,6 +64,9 @@ function _pushforward!(
 )
     dy = zero(eltype(f.reverse_storage))
     for child in children
+        if _is_object(f, child)
+            continue
+        end
         partial = _view_linear(f.partials_storage, f.sizes, child)
         dx = _view_linear(f.reverse_storage, f.sizes, child)
         dy += mapreduce(_directional_term, +, partial, dx; init = zero(dy))
@@ -74,22 +80,24 @@ function _pushforward!(::typeof(*), f, k, children)
         return _pushforward_diagonal!(f, k, children)
     end
     lhs, rhs = children
-    return _reshape_call(
-        f.reverse_storage,
-        f.sizes,
-        (k, lhs, rhs),
-        _matmul_pushforward!,
-        (f, lhs, rhs),
+    return _matmul_pushforward!(
+        f.adjoints[k],
+        f.primals[lhs],
+        f.primals[rhs],
+        f.adjoints[lhs],
+        f.adjoints[rhs],
     )
 end
 
-function _matmul_pushforward!(f, lhs, rhs, out, da, db)
-    if f.nodes[lhs].type != NODE_VALUE_BLOCK
-        b = reshape(_view_linear(f.forward_storage, f.sizes, rhs), size(db))
+function _matmul_pushforward!(out, a, b, da, db)
+    if da === nothing
+        if db !== nothing
+            LinearAlgebra.mul!(out, a, db)
+        end
+    elseif db === nothing
         LinearAlgebra.mul!(out, da, b)
-    end
-    if f.nodes[rhs].type != NODE_VALUE_BLOCK
-        a = reshape(_view_linear(f.forward_storage, f.sizes, lhs), size(da))
+    else
+        LinearAlgebra.mul!(out, da, b)
         LinearAlgebra.mul!(out, a, db, true, true)
     end
     return
@@ -102,7 +110,23 @@ function _pushforward!(
     k,
     children,
 )
-    return _forward!(Base.broadcasted, op, f, k, children, f.reverse_storage)
+    lhs, rhs = children
+    return _broadcast_linear_tangent!(
+        op,
+        f.adjoints[k],
+        f.adjoints[lhs],
+        f.adjoints[rhs],
+    )
+end
+
+function _broadcast_linear_tangent!(op::F, out, da, db) where {F}
+    broadcast!(
+        op,
+        out,
+        something(da, zero(eltype(out))),
+        something(db, zero(eltype(out))),
+    )
+    return
 end
 
 function _pushforward!(
@@ -113,18 +137,19 @@ function _pushforward!(
     children,
 )
     lhs, rhs = children
-    return _reshape_call(
-        f.reverse_storage,
-        f.sizes,
-        (k, lhs, rhs),
-        _broadcast_pushforward!,
-        (op, f, lhs, rhs),
+    return _broadcast_pushforward!(
+        op,
+        f.adjoints[k],
+        f.adjoints[lhs],
+        f.adjoints[rhs],
+        f.primals[lhs],
+        f.primals[rhs],
     )
 end
 
-function _broadcast_pushforward!(op::F, f, lhs, rhs, out, da, db) where {F}
-    a = reshape(_view_linear(f.forward_storage, f.sizes, lhs), size(da))
-    b = reshape(_view_linear(f.forward_storage, f.sizes, rhs), size(db))
+function _broadcast_pushforward!(op::F, out, ta, tb, a, b) where {F}
+    da = something(ta, zero(eltype(out)))
+    db = something(tb, zero(eltype(out)))
     if op === (*)
         @. out = _directional_term(b, da) + _directional_term(a, db)
     else
@@ -137,6 +162,9 @@ end
 function _pushforward!(::typeof(Base.broadcasted), ::typeof(^), f, k, children)
     lhs, rhs = children
     out = _view_linear(f.reverse_storage, f.sizes, k)
+    if _is_object(f, lhs)
+        return
+    end
     dx = _view_linear(f.reverse_storage, f.sizes, lhs)
     return _apply_power_derivative!(out, dx, f, lhs, rhs)
 end
@@ -154,10 +182,15 @@ function _forward_jvp!(
 end
 
 function _forward_jvp!(op::_ChainRulesOperator, tape, d, k, children, dotted)
-    out = _node_view(tape.forward_storage, tape.sizes, k)
-    dout = _node_view(tape.reverse_storage, tape.sizes, k)
-    args = _rule_arguments(tape.forward_storage, tape.sizes, children)
-    tangents = _rule_arguments(tape.reverse_storage, tape.sizes, children)
+    out = tape.primals[k]
+    dout = tape.adjoints[k]
+    args = _rule_arguments(tape, children)
+    tangents = map(Tuple(children)) do child
+        if _is_object(tape, child)
+            return dotted ? zero(eltype(dout)) : ChainRulesCore.ZeroTangent()
+        end
+        return _rule_argument(tape.adjoints[child])
+    end
     if dotted && ndims(out) > 0
         # Broadcast each input and its tangent together over the output axes.
         paired = map((x, dx) -> Base.broadcasted(tuple, x, dx), args, tangents)
@@ -210,6 +243,9 @@ function _contract_pullback(back, seed, tangents)
     cots = Base.tail(back(seed))
     dy = zero(eltype(seed))
     for (i, dx) in enumerate(tangents)
+        if dx isa ChainRulesCore.AbstractZero
+            continue
+        end
         value = ChainRulesCore.unthunk(cots[i])
         if value isa ChainRulesCore.AbstractZero
             continue

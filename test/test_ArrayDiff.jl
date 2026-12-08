@@ -809,6 +809,23 @@ function test_model_typed_default_is_float64()
     return
 end
 
+function test_constant_residual()
+    b = Float32[3, -1]
+    ev = ArrayDiff.evaluator(x -> b, 3)
+    tape = ev.backend.residual.expr
+    @test only(ev.model.residual.constants) === b
+    @test only(tape.primals) === b
+    @test isempty(tape.forward_storage)
+    @test isempty(tape.partials_storage)
+    @test isempty(tape.reverse_storage)
+    x, v, out = ones(3), ones(3), zeros(2)
+    @test ArrayDiff.residual_dimension(ev) == 2
+    @test ArrayDiff.eval_residual!(ev, out, x) == b
+    @test ArrayDiff.eval_residual_jprod!(ev, out, x, v) == zeros(2)
+    @test ArrayDiff.eval_residual_jtprod!(ev, v, x, Float64.(b)) == zeros(3)
+    return
+end
+
 function test_model_typed_float32_parse_value()
     model = ArrayDiff.Model{Float32}()
     x = MOI.VariableIndex(1)

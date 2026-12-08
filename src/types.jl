@@ -7,7 +7,8 @@
 """
     struct Expression
         nodes::Vector{Node}
-        values::Vector{Float64}
+        values::Vector{T}
+        constants::Vector{Any}
         block_shapes::Dict{Int,Vector{Int}}
     end
 
@@ -15,24 +16,24 @@ The core type that represents a nonlinear expression. See the MathOptInterface
 documentation for information on how the nodes and values form an expression
 tree.
 
-`block_shapes[k]` is the shape of node `k` (as a `Vector{Int}` of dimensions:
-`[m]` for a 1D vector block, `[m, n]` for a 2D matrix block, `[m, n, p]` for a
-3D tensor block, ...) when `nodes[k]` is one of `NODE_MOI_VARIABLE_BLOCK`,
-`NODE_VARIABLE_BLOCK`, or `NODE_VALUE_BLOCK`. Block nodes are leaves that
-stand in for an entire `prod(shape)`-element array of variables (or
-constants), preserving contiguity end-to-end so the AD tape can be filled and
-gathered with single contiguous bulk operations.
+`values` holds scalar coefficients of type `T`. `constants` holds array
+operands in their original shapes. `block_shapes[k]` gives the shape of
+a contiguous variable block starting at the variable index in node `k`.
 """
 struct Expression{T}
     nodes::Vector{Node}
     values::Vector{T}
+    constants::Vector{Any}
     block_shapes::Dict{Int,Vector{Int}}
-    Expression{T}() where {T} = new{T}(Node[], T[], Dict{Int,Vector{Int}}())
+    function Expression{T}() where {T}
+        return new{T}(Node[], T[], Any[], Dict{Int,Vector{Int}}())
+    end
 end
 
 function Base.:(==)(x::Expression, y::Expression)
     return x.nodes == y.nodes &&
            x.values == y.values &&
+           x.constants == y.constants &&
            x.block_shapes == y.block_shapes
 end
 
@@ -115,6 +116,7 @@ function _subexpression_and_linearity(
         nodes,
         adj,
         convert(Vector{eltype(S)}, expr.values),
+        expr.constants,
         copy(expr.block_shapes),
         partials_storage_ϵ,
         linearity[1],

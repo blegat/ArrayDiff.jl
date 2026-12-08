@@ -30,9 +30,7 @@ field, which should be interpreted as follows:
  * `NODE_VARIABLE_BLOCK`: same as `NODE_MOI_VARIABLE_BLOCK` but after MOI
    variable indices have been remapped to consecutive 1-based internal
    indices. `index` is the FIRST internal index of the block.
- * `NODE_VALUE_BLOCK`: a contiguous block of constants. `index` is the start
-   index in the `.values` field; the next `m * n` entries (column-major) are
-   the block's data. Shape stored in `Expression.block_shapes`.
+ * `NODE_VALUE_BLOCK`: the index of the array in `Expression.constants`.
 """
 @enum(
     NodeType,

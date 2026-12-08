@@ -51,7 +51,7 @@ function _parse_moi_stack!(
     ::Vector{Tuple{Int,Any}},
     data::Model,
     expr::Expression,
-    x::Union{Real,MOI.VariableIndex},
+    x::Union{Real,AbstractArray{<:Real},MOI.VariableIndex},
     parent_index::Int,
 )
     return parse_expression(data, expr, x, parent_index)
@@ -161,26 +161,5 @@ function _parse_moi_stack!(
     # which is the layout `_view_array` will see at evaluation time.
     push!(expr.nodes, Node(NODE_MOI_VARIABLE_BLOCK, x.offset + 1, parent_index))
     expr.block_shapes[length(expr.nodes)] = collect(x.size)
-    return
-end
-
-# ── Constant arrays ────────────────────────────────────────────
-
-function _parse_moi_stack!(
-    ::Vector{Tuple{Int,Any}},
-    ::Model,
-    expr::Expression,
-    x::AbstractArray{<:Real},
-    parent_index::Int,
-)
-    # Emit a single value block. We push the flat values to
-    # `expr.values` in column-major order (matching `Array{Float64}`'s memory
-    # layout); `node.index` records the start of that contiguous range so
-    # `_SubexpressionStorage` can copy it into the tape in one block at
-    # construction time.
-    start_idx = length(expr.values) + 1
-    append!(expr.values, x)
-    push!(expr.nodes, Node(NODE_VALUE_BLOCK, start_idx, parent_index))
-    expr.block_shapes[length(expr.nodes)] = collect(size(x))
     return
 end
