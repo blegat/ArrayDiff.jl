@@ -73,6 +73,13 @@ function _setindex!(storage, value, f, k::Int, j)
     return value
 end
 
+function _setscalar!(storage::Vector, value, f, k::Int)
+    if !_is_object(f, k)
+        storage[_scalar_pos(f.sizes, k)] = value
+    end
+    return value
+end
+
 function _setscalar!(storage, value, f, k::Int)
     if !_is_object(f, k)
         _view_scalar(storage, f.sizes, k) .= value
