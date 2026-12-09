@@ -810,7 +810,7 @@ function test_model_typed_default_is_float64()
 end
 
 function test_constant_residual()
-    b = Float32[3, -1]
+    b = [3.0, -1.0]
     ev = ArrayDiff.evaluator(x -> b, 3)
     tape = ev.backend.residual.expr
     @test only(ev.model.residual.constants) === b
@@ -822,7 +822,31 @@ function test_constant_residual()
     @test ArrayDiff.residual_dimension(ev) == 2
     @test ArrayDiff.eval_residual!(ev, out, x) == b
     @test ArrayDiff.eval_residual_jprod!(ev, out, x, v) == zeros(2)
-    @test ArrayDiff.eval_residual_jtprod!(ev, v, x, Float64.(b)) == zeros(3)
+    @test ArrayDiff.eval_residual_jtprod!(ev, v, x, b) == zeros(3)
+    return
+end
+
+function test_matrix_constant_adapts_to_cpu_tape()
+    x, y = MOI.VariableIndex.(1:2)
+    A = [1.01 2.02; 3.03 4.04]
+    model = ArrayDiff.Model{Float32}()
+    ArrayDiff.set_objective(model, :(sum($A * [$x, $y])))
+    evaluator =
+        ArrayDiff.Evaluator(model, ArrayDiff.Mode{Vector{Float32}}(), [x, y])
+    MOI.initialize(evaluator, [:Grad])
+    tape = evaluator.backend.objective.expr
+    constant = only(
+        tape.primals[i] for i in eachindex(tape.nodes) if
+        tape.nodes[i].type == ArrayDiff.NODE_VALUE_BLOCK
+    )
+    @test only(model.objective.constants) === A
+    @test constant isa Matrix{Float32}
+    @test constant == Float32.(A)
+    v = Float32[1, 2]
+    g = zeros(Float32, 2)
+    @test MOI.eval_objective(evaluator, v) ≈ sum(Float32.(A) * v)
+    MOI.eval_objective_gradient(evaluator, g, v)
+    @test g ≈ vec(sum(Float32.(A); dims = 1))
     return
 end
 
