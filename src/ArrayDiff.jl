@@ -113,7 +113,7 @@ model(::Mode{S}) where {S} = Model{eltype(S)}()
 # Hook so that solvers using `MOI.Nonlinear.model(backend)` (for example,
 # NLopt and NLPModelsJuMP) receive an ArrayDiff model for an ArrayDiff mode.
 # ArrayDiff handles scalar nonlinear functions. The outer layers own quadratic
-# functions, variables, bounds, parameters, and vector nonlinear oracles.
+# functions, decision variables, bounds, and vector nonlinear oracles.
 function Nonlinear.model(mode::Mode)
     return Nonlinear.ModelWithQuad(Nonlinear.ModelWithOracles(model(mode)))
 end
@@ -133,10 +133,6 @@ function Nonlinear.set_objective(model::Model, ::Nothing)
     return
 end
 
-Nonlinear._parameter_values(model::Model) = model.parameters
-function Nonlinear._has_objective(evaluator::Evaluator)
-    return evaluator.model.objective !== nothing
-end
 MOI.supports_incremental_interface(::Model) = true
 MOI.supports(::Model, ::MOI.ObjectiveSense) = true
 MOI.get(model::Model, ::MOI.ObjectiveSense) = model.objective_sense
