@@ -111,9 +111,9 @@ function _replace_moi_variables(
                 node.parent,
             )
         elseif node.type == NODE_MOI_VARIABLE_BLOCK
-            # `node.index` is the FIRST MOI variable index in the block. For an
-            # `ArrayOfContiguousVariables`, all variables in the block are
-            # contiguous in MOI's ordering, so we just remap the first index
+            # `node.index` is the FIRST MOI variable index in the block. For a
+            # `GenOpt.ContiguousArrayOfVariables`, all variables in the block
+            # are contiguous in MOI's ordering, so we just remap the first index
             # and reuse it as the consecutive offset. The block's length comes
             # from `Expression.block_shapes[i]`, which the caller threads
             # through separately.

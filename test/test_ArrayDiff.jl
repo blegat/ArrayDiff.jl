@@ -8,6 +8,7 @@ import MathOptInterface as MOI
 const Nonlinear = MOI.Nonlinear
 
 import ArrayDiff
+import GenOpt
 
 function runtests()
     for name in names(@__MODULE__; all = true)
@@ -852,7 +853,7 @@ end
 
 function test_constant_array_operations()
     c = [0.25, -2.0]
-    x = ArrayDiff.ArrayOfContiguousVariables{1}(0, (2,))
+    x = GenOpt.ContiguousArrayOfVariables(0, (2,))
     model = ArrayDiff.Model()
     ArrayDiff.set_residual!(model, :(tanh.($c) .+ $c .^ 3 .+ sum($c) .* $x))
     ev = ArrayDiff.Evaluator(model, ArrayDiff.Mode(), MOI.VariableIndex.(1:2))
@@ -1003,10 +1004,10 @@ function test_array_jacobian_products()
     mode = ArrayDiff.Mode()
     x = MOI.VariableIndex.(1:4)
     a, b = x
-    A = ArrayDiff.ArrayOfContiguousVariables{2}(0, (2, 2))
+    A = GenOpt.ContiguousArrayOfVariables(0, (2, 2))
     B = [1.0 -3.0; 2.0 0.5]
     c = 2:3
-    tensor = ArrayDiff.ArrayOfContiguousVariables{3}(0, (2, 1, 2))
+    tensor = GenOpt.ContiguousArrayOfVariables(0, (2, 1, 2))
     weights = reshape([0.5, -2.0], 1, 1, 2)
     col = :([2.0, -0.5])
     row = :([1.0 2.0])

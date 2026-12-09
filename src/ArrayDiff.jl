@@ -8,6 +8,7 @@ module ArrayDiff
 
 import ChainRulesCore
 import ForwardDiff
+import GenOpt
 import LinearAlgebra
 import MathOptInterface as MOI
 const Nonlinear = MOI.Nonlinear
