@@ -44,9 +44,13 @@ end
 
 function _forward!(::typeof(Base.broadcasted), ::typeof(tanh), f, k, child::Int)
     out = _view_linear(f.forward_storage, f.sizes, k)
+    if _is_object(f, child)
+        out .= tanh.(vec(f.primals[child]))
+        return
+    end
     inp = _view_linear(f.forward_storage, f.sizes, child)
-    partials = _view_linear(f.partials_storage, f.sizes, child)
     out .= tanh.(inp)
+    partials = _view_linear(f.partials_storage, f.sizes, child)
     partials .= one(eltype(out)) .- out .* out
     return
 end
@@ -56,6 +60,9 @@ end
 function _reverse_diagonal!(f, k, children)
     rev_parent = _view_linear(f.reverse_storage, f.sizes, k)
     for child in children
+        if _is_object(f, child)
+            continue
+        end
         @assert _size(f.sizes, k) == _size(f.sizes, child)
         rev_child = _view_linear(f.reverse_storage, f.sizes, child)
         partial = _view_linear(f.partials_storage, f.sizes, child)
@@ -107,18 +114,33 @@ function _forward!(::typeof(-), f, k, children::AbstractVector)
     return
 end
 
+# Function barriers specialize the kernels on the concrete operands.
+function _mul!(out, a, b)
+    LinearAlgebra.mul!(out, a, b)
+    return
+end
+
+function _broadcast!(op::F, out, a, b) where {F}
+    broadcast!(op, out, a, b)
+    return
+end
+
+function _sum!(out, a)
+    sum!(out, a)
+    return
+end
+
+function _sum!(op::F, out, a) where {F}
+    sum!(op, out, a)
+    return
+end
+
 function _forward!(::typeof(*), f, k, children::AbstractVector)
     T = eltype(f.forward_storage)
     if f.sizes.ndims[k] != 0
         @assert length(children) == 2
         ix1, ix2 = children
-        _reshape_call(
-            f.forward_storage,
-            f.sizes,
-            (k, ix1, ix2),
-            LinearAlgebra.mul!,
-            (),
-        )
+        _mul!(f.primals[k], f.primals[ix1], f.primals[ix2])
     else
         tmp_prod = one(T)
         for ix in children
@@ -153,46 +175,16 @@ function _reverse!(::typeof(*), f, k, children::AbstractVector)
         return _reverse_diagonal!(f, k, children)
     end
     ix1, ix2 = children
-    if f.nodes[ix1].type != NODE_VALUE_BLOCK
-        _reshape_call(
-            f.forward_storage,
-            f.sizes,
-            (ix2,),
-            _matmul_reverse_outer,
-            (f.reverse_storage, f.sizes, true, ix1, k),
-        )
+    if !_is_object(f, ix1)
+        _matmul_reverse!(true, f.primals[ix2], f.adjoints[ix1], f.adjoints[k])
     end
-    if f.nodes[ix2].type != NODE_VALUE_BLOCK
-        _reshape_call(
-            f.forward_storage,
-            f.sizes,
-            (ix1,),
-            _matmul_reverse_outer,
-            (f.reverse_storage, f.sizes, false, ix2, k),
-        )
+    if !_is_object(f, ix2)
+        _matmul_reverse!(false, f.primals[ix1], f.adjoints[ix2], f.adjoints[k])
     end
     return
 end
 
-function _matmul_reverse_outer(
-    reverse_storage,
-    sizes::Sizes,
-    lhs::Bool,
-    ix::Int,
-    k::Int,
-    v,
-)
-    _reshape_call(
-        reverse_storage,
-        sizes,
-        (ix, k),
-        _matmul_reverse_inner!,
-        (lhs, v),
-    )
-    return
-end
-
-function _matmul_reverse_inner!(lhs::Bool, v, rev_v, rev_parent)
+function _matmul_reverse!(lhs::Bool, v, rev_v, rev_parent)
     if lhs
         LinearAlgebra.mul!(rev_v, rev_parent, transpose(v))
     else
@@ -339,7 +331,7 @@ function _forward!(
     for j in _eachindex(f.sizes, ix2)
         @j f.partials_storage[ix2] = one(T)
         val = @j storage[ix2]
-        _setindex!(storage, val, f.sizes, k, j + nb_cols1 * col_size)
+        _setindex!(storage, val, f, k, j + nb_cols1 * col_size)
     end
     return
 end
@@ -354,8 +346,7 @@ function _reverse!(::typeof(hcat), f, k, children::AbstractVector)
     end
     for j in _eachindex(f.sizes, ix2)
         pos = j + nb_cols1 * col_size
-        @j f.reverse_storage[ix2] =
-            _getindex(f.reverse_storage, f.sizes, k, pos)
+        @j f.reverse_storage[ix2] = _getindex(f.reverse_storage, f, k, pos)
     end
     return
 end
@@ -378,7 +369,7 @@ function _forward!(
         _setindex!(
             storage,
             val,
-            f.sizes,
+            f,
             k,
             div(j-1, nb_rows1) * nb_rows + 1 + (j-1) % nb_rows1,
         )
@@ -389,7 +380,7 @@ function _forward!(
         _setindex!(
             storage,
             val,
-            f.sizes,
+            f,
             k,
             div(j-1, nb_rows1) * nb_rows + 1 + (j-1) % nb_rows1 + nb_rows1,
         )
@@ -404,13 +395,11 @@ function _reverse!(::typeof(vcat), f, k, children::AbstractVector)
     nb_rows = nb_rows1 + nb_rows2
     for j in _eachindex(f.sizes, ix1)
         pos = div(j-1, nb_rows1) * nb_rows + 1 + (j-1) % nb_rows1
-        @j f.reverse_storage[ix1] =
-            _getindex(f.reverse_storage, f.sizes, k, pos)
+        @j f.reverse_storage[ix1] = _getindex(f.reverse_storage, f, k, pos)
     end
     for j in _eachindex(f.sizes, ix2)
         pos = div(j-1, nb_rows1) * nb_rows + 1 + (j-1) % nb_rows1 + nb_rows1
-        @j f.reverse_storage[ix2] =
-            _getindex(f.reverse_storage, f.sizes, k, pos)
+        @j f.reverse_storage[ix2] = _getindex(f.reverse_storage, f, k, pos)
     end
     return
 end
@@ -464,6 +453,11 @@ function _forward!(
 )
     T = eltype(storage)
     ix = only(children)
+    if _is_object(f, ix)
+        @s storage[k] =
+            storage === f.forward_storage ? sum(f.primals[ix]) : zero(T)
+        return
+    end
     inp = _view_linear(storage, f.sizes, ix)
     fill!(_view_linear(f.partials_storage, f.sizes, ix), one(T))
     @s storage[k] = sum(inp)
@@ -472,6 +466,9 @@ end
 
 function _reverse!(::typeof(sum), f, k, children::AbstractVector)
     ix = only(children)
+    if _is_object(f, ix)
+        return
+    end
     # Broadcasting a zero-dimensional view avoids a GPU scalar read.
     _view_linear(f.reverse_storage, f.sizes, ix) .=
         _view_scalar(f.reverse_storage, f.sizes, k)
@@ -487,16 +484,21 @@ function _forward!(
 )
     @assert length(children) == 2 "`sum_dims` expects (array, dims_vector)"
     arr_ix, dims_ix = children
-    @assert f.nodes[dims_ix].type == NODE_VALUE_BLOCK
-    _reshape_call(storage, f.sizes, (k, arr_ix), sum!)
+    @assert _is_object(f, dims_ix)
+    if storage === f.forward_storage || !_is_object(f, arr_ix)
+        views = storage === f.forward_storage ? f.primals : f.adjoints
+        _sum!(views[k], views[arr_ix])
+    end
     return
 end
 
 function _reverse!(::typeof(_sum_dims_op), f, k, children::AbstractVector)
     @assert length(children) == 2 "`sum_dims` expects (array, dims_vector)"
     arr_ix, dims_ix = children
-    @assert f.nodes[dims_ix].type == NODE_VALUE_BLOCK
-    _reshape_call(f.reverse_storage, f.sizes, (arr_ix, k), _reverse_sum_dims!)
+    @assert _is_object(f, dims_ix)
+    if !_is_object(f, arr_ix)
+        _reverse_sum_dims!(f.adjoints[arr_ix], f.adjoints[k])
+    end
     return
 end
 
@@ -516,11 +518,10 @@ function _forward!(
     f,
     k,
     children::AbstractVector,
-    storage = f.forward_storage,
 )
     @assert length(children) == 2
     lhs, rhs = children
-    _reshape_call(storage, f.sizes, (k, lhs, rhs), broadcast!, (op,))
+    _broadcast!(op, f.primals[k], f.primals[lhs], f.primals[rhs])
     return
 end
 
@@ -538,14 +539,18 @@ function _forward!(
     @assert f.nodes[ix2].type == NODE_VALUE
     exponent = f.const_values[f.nodes[ix2].index]
     out = _view_linear(f.forward_storage, f.sizes, k)
+    if _is_object(f, ix1)
+        out .= pow.(vec(f.primals[ix1]), exponent)
+        return
+    end
     inp = _view_linear(f.forward_storage, f.sizes, ix1)
-    partials = _view_linear(f.partials_storage, f.sizes, ix1)
     if exponent == 2
         out .= inp .* inp
     elseif exponent == 1
         out .= inp
     else
         out .= pow.(inp, exponent)
+        partials = _view_linear(f.partials_storage, f.sizes, ix1)
         partials .= exponent .* pow.(inp, exponent - 1)
     end
     return
@@ -570,8 +575,12 @@ function _reverse!(
 )
     @assert length(children) == 2
     lhs, rhs = children
-    _reshape_call(f.reverse_storage, f.sizes, (lhs, k), sum!)
-    _reshape_call(f.reverse_storage, f.sizes, (rhs, k), sum!, (op,))
+    if !_is_object(f, lhs)
+        _sum!(f.adjoints[lhs], f.adjoints[k])
+    end
+    if !_is_object(f, rhs)
+        _sum!(op, f.adjoints[rhs], f.adjoints[k])
+    end
     return
 end
 
@@ -584,80 +593,36 @@ function _reverse!(
 )
     @assert length(children) == 2
     lhs, rhs = children
-    _reshape_call(
-        f.reverse_storage,
-        f.sizes,
-        (k, lhs, rhs),
-        _reverse_broadcasted_inputs!,
-        (op, f, lhs, rhs),
+    _reverse_broadcasted!(
+        op,
+        f.adjoints[k],
+        f.adjoints[lhs],
+        f.adjoints[rhs],
+        f.primals[lhs],
+        f.primals[rhs],
     )
     return
 end
 
-function _reverse_broadcasted_inputs!(
-    op::F,
-    f,
-    lhs,
-    rhs,
-    dout,
-    dlhs,
-    drhs,
-) where {F}
-    return _reshape_call(
-        f.forward_storage,
-        f.sizes,
-        (lhs, rhs),
-        _reverse_broadcasted!,
-        (op, dout, dlhs, drhs),
-    )
+# Sum over broadcast axes into the active operand's adjoint.
+function _reduce_adjoint!(dest, op::F, args...) where {F}
+    if dest !== nothing
+        fill!(dest, zero(eltype(dest)))
+        bc = Broadcast.instantiate(Broadcast.broadcasted(op, args...))
+        Base.mapreducedim!(identity, Base.add_sum, dest, bc)
+    end
+    return
 end
 
 function _reverse_broadcasted!(::typeof(*), dout, dlhs, drhs, lhs, rhs)
-    # mapreducedim! accumulates into the destination on each sweep.
-    fill!(dlhs, zero(eltype(dlhs)))
-    # Would need `conj` once we support `Complex`
-    Base.mapreducedim!(
-        identity,
-        Base.add_sum,
-        dlhs,
-        Broadcast.instantiate(Broadcast.broadcasted(*, dout, rhs)),
-    )
-    fill!(drhs, zero(eltype(drhs)))
-    Base.mapreducedim!(
-        identity,
-        Base.add_sum,
-        drhs,
-        Broadcast.instantiate(Broadcast.broadcasted(*, lhs, dout)),
-    )
+    _reduce_adjoint!(dlhs, *, dout, rhs)
+    _reduce_adjoint!(drhs, *, lhs, dout)
     return
 end
 
-# Reverse for broadcasted `:/`. `z = x ./ y`:
-#   ∂z/∂x = 1 ./ y          → dx += dout ./ y
-#   ∂z/∂y = -x ./ y .^ 2    → dy += -dout .* x ./ y .^ 2
 function _reverse_broadcasted!(::typeof(/), dout, dlhs, drhs, lhs, rhs)
-    fill!(dlhs, zero(eltype(dlhs)))
-    Base.mapreducedim!(
-        identity,
-        Base.add_sum,
-        dlhs,
-        Broadcast.instantiate(Broadcast.broadcasted(/, dout, rhs)),
-    )
-    fill!(drhs, zero(eltype(drhs)))
-    # dy += -dout * lhs / rhs^2, written lazily so no temporary materializes.
-    Base.mapreducedim!(
-        identity,
-        Base.add_sum,
-        drhs,
-        Broadcast.instantiate(
-            Broadcast.broadcasted(
-                (do_, l, r) -> -do_ * l / (r * r),
-                dout,
-                lhs,
-                rhs,
-            ),
-        ),
-    )
+    _reduce_adjoint!(dlhs, /, dout, rhs)
+    _reduce_adjoint!(drhs, (d, l, r) -> -d * l / (r * r), dout, lhs, rhs)
     return
 end
 
@@ -669,6 +634,9 @@ function _reverse!(
     children::AbstractVector,
 )
     lhs, rhs = children
+    if _is_object(f, lhs)
+        return
+    end
     parent = _view_linear(f.reverse_storage, f.sizes, k)
     child = _view_linear(f.reverse_storage, f.sizes, lhs)
     return _apply_power_derivative!(child, parent, f, lhs, rhs)

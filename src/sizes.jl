@@ -38,19 +38,7 @@ _eachindex(sizes::Sizes, k) = Base.OneTo(_length(sizes, k))
 _length(sizes::Sizes) = sizes.storage_offset[end]
 
 function _storage_range(sizes::Sizes, k::Int)
-    return sizes.storage_offset[k] .+ _eachindex(sizes, k)
-end
-
-function _getscalar(x, sizes::Sizes, k::Int)
-    return x[sizes.storage_offset[k]+1]
-end
-
-function _setscalar!(x, value, sizes::Sizes, k::Int)
-    # Use a 1-element view + broadcast so this works on GPU storage as well as
-    # `Vector{Float64}`. Direct `x[idx] = value` is a scalar setindex which
-    # GPUArrays disallows by default.
-    _view_scalar(x, sizes, k) .= value
-    return value
+    return (sizes.storage_offset[k]+1):sizes.storage_offset[k+1]
 end
 
 """
@@ -62,12 +50,34 @@ broadcast-style read or write that's safe on a GPU array.
 """
 @inline _scalar_pos(sizes::Sizes, k::Int) = sizes.storage_offset[k] + 1
 
-function _getindex(x, sizes::Sizes, k::Int, j)
-    return x[sizes.storage_offset[k]+j]
+_is_object(f, k) = f.nodes[k].type == NODE_VALUE_BLOCK
+
+function _getindex(storage::AbstractVector{T}, f, k::Int, j) where {T}
+    if _is_object(f, k)
+        if storage !== f.forward_storage
+            return zero(T)
+        end
+        c = f.primals[k]
+        if c isa Vector{T} || c isa Matrix{T}
+            return c[j]
+        end
+        return convert(T, c[j])::T
+    end
+    return storage[f.sizes.storage_offset[k]+j]
 end
 
-function _setindex!(x, value, sizes::Sizes, k::Int, j)
-    return x[sizes.storage_offset[k]+j] = value
+function _setindex!(storage, value, f, k::Int, j)
+    if !_is_object(f, k)
+        storage[f.sizes.storage_offset[k]+j] = value
+    end
+    return value
+end
+
+function _setscalar!(storage, value, f, k::Int)
+    if !_is_object(f, k)
+        _view_scalar(storage, f.sizes, k) .= value
+    end
+    return value
 end
 
 function _view_scalar(storage::AbstractVector, sizes::Sizes, k::Int)
@@ -113,135 +123,28 @@ function _view_matrix(storage::AbstractVector, sizes::Sizes, k::Int)
     return reshape(v, (m, n))
 end
 
-# Force specialization, (args..., x) is calling Core._apply_iterate
-@inline _push(::Tuple{}, x) = (x,)
-@inline _push(t::Tuple{Any}, x) = (t[1], x)
-@inline _push(t::Tuple{Any,Any}, x) = (t[1], t[2], x)
-@inline _push(t::Tuple{Any,Any,Any}, x) = (t[1], t[2], t[3], x)
-@inline _push(t::Tuple{Any,Any,Any,Any}, x) = (t[1], t[2], t[3], t[4], x)
-@inline _push(t::Tuple{Any,Any,Any,Any,Any}, x) =
-    (t[1], t[2], t[3], t[4], t[5], x)
-@inline _push(t::Tuple{Any,Any,Any,Any,Any,Any}, x) =
-    (t[1], t[2], t[3], t[4], t[5], t[6], x)
-@inline _push(t::Tuple{Any,Any,Any,Any,Any,Any,Any}, x) =
-    (t[1], t[2], t[3], t[4], t[5], t[6], t[7], x)
-
-# The following is almost allocation-free but I couldn't figure out why it's not
-# Claude generated below an implementation with a generated function but it if we could
-# make the simpler version, without @generated, work, it would be simpler.
-
-#@inline function _reshape_call(
-#    _,
-#    _::Sizes,
-#    ::Tuple{},
-#    op::F,
-#    args::Tuple,
-#) where {F<:Function}
-#    op(args...)
-#    return
-#end
-
-#@inline function _reshape_call(
-#    storage,
-#    sizes::Sizes,
-#    nodes::NTuple{N,Int},
-#    op::F,
-#    args::Tuple,
-#) where {N,F<:Function}
-#    node = first(nodes)
-#    ndims = sizes.ndims[node]
-#    if ndims == 0
-#        _reshape_call(
-#            storage,
-#            sizes,
-#            Base.tail(nodes),
-#            op,
-#            _push(args, _view_scalar(storage, sizes, node)),
-#        )
-#    elseif ndims == 1
-#        _reshape_call(
-#            storage,
-#            sizes,
-#            Base.tail(nodes),
-#            op,
-#            _push(args, _view_linear(storage, sizes, node)),
-#        )
-#    elseif ndims == 2
-#        _reshape_call(
-#            storage,
-#            sizes,
-#            Base.tail(nodes),
-#            op,
-#            _push(args, _view_matrix(storage, sizes, node)),
-#        )
-#    else
-#        @assert false
-#        #        _reshape_call(
-#        #            storage,
-#        #            sizes,
-#        #            Base.tail(nodes),
-#        #            args...,
-#        #            _view_array(storage, sizes, node), # TODO
-#        #        )
-#    end
-#    return
-#end
-
-@generated function _reshape_call(
-    storage,
-    sizes::Sizes,
-    nodes::NTuple{N,Int},
-    op::F,
-    args::Tuple = (),
-) where {N,F}
-    # At each level, branch on ndims and CONTINUE recursively inside the chosen
-    # branch with the concrete view type. No phi-merge into Any, no Union args.
-    # The price: 4^N specialized paths, but each is fully type-stable.
-    function emit_level(i, args_sym)
-        if i > N
-            return Expr(:call, :op, Expr(:..., args_sym))
+# Array kernels consume shaped views of the tape or the original constant.
+function _operand_views(storage, sizes, nodes, constants)
+    return map!(Vector{Any}(undef, length(nodes)), eachindex(nodes)) do k
+        if nodes[k].type == NODE_VALUE_BLOCK
+            if constants === nothing
+                return nothing
+            end
+            return _adapt_constant(storage, constants[nodes[k].index])
+        elseif sizes.ndims[k] == 0
+            return _view_scalar(storage, sizes, k)
+        elseif sizes.ndims[k] == 1
+            return _view_linear(storage, sizes, k)
+        elseif sizes.ndims[k] == 2
+            return _view_matrix(storage, sizes, k)
         end
-        node_i = Symbol(:node_, i)
-        nd_i = Symbol(:nd_, i)
-        # In each branch, push the concrete view onto args and recurse to next level.
-        function with_view(view_call)
-            v = Symbol(:view_, i)
-            a = Symbol(:args_, i)
-            return Expr(
-                :block,
-                :($v = $view_call),
-                :($a = _push($args_sym, $v)),
-                emit_level(i + 1, a),
-            )
-        end
-        return Expr(
-            :block,
-            :($node_i = nodes[$i]),
-            :($nd_i = sizes.ndims[$node_i]),
-            Expr(
-                :if,
-                :($nd_i == 0),
-                with_view(:(_view_scalar(storage, sizes, $node_i))),
-                Expr(
-                    :elseif,
-                    :($nd_i == 1),
-                    with_view(:(_view_linear(storage, sizes, $node_i))),
-                    Expr(
-                        :elseif,
-                        :($nd_i == 2),
-                        with_view(:(_view_matrix(storage, sizes, $node_i))),
-                        with_view(:(_view_array(storage, sizes, $node_i))),
-                    ),
-                ),
-            ),
-        )
+        return reshape(_view_linear(storage, sizes, k), Tuple(_size(sizes, k)))
     end
-    return Expr(:block, emit_level(1, :args), :(return nothing))
 end
 
 """
-    @s(storage[node]) -> _getscalar(storage, f.sizes, node)
-    @s(storage[node] = value) -> _setscalar!(storage, value, f.sizes, node)
+    @s(storage[node]) -> _getindex(storage, f, node, 1)
+    @s(storage[node] = value) -> _setscalar!(storage, value, f, node)
 
 This "at scalar" converts `getindex` and `setindex!` calls to access the
 scalar in a vector corresponding to a node.
@@ -256,20 +159,20 @@ macro s(expr)
             :_setscalar!,
             esc(lhs.args[1]),
             esc(rhs),
-            esc(:(f.sizes)),
+            esc(:f),
             esc(lhs.args[2]),
         )
     elseif Meta.isexpr(expr, :ref) && length(expr.args) == 2
         arr, idx = expr.args
-        return Expr(:call, :_getscalar, esc(arr), esc(:(f.sizes)), esc(idx))
+        return Expr(:call, :_getindex, esc(arr), esc(:f), esc(idx), 1)
     else
         error("Unsupported expression `$expr`")
     end
 end
 
 """
-    @j(storage[node]) -> _getindex(storage, f.sizes, node, j)
-    @j(storage[node] = value) -> _setindex!(storage, value, f.sizes, node, j)
+    @j(storage[node]) -> _getindex(storage, f, node, j)
+    @j(storage[node] = value) -> _setindex!(storage, value, f, node, j)
 
 This "at `j`" converts `getindex` and `setindex!` calls to access
 the sub-array in a vector corresponding to a node at its `j`th index.
@@ -284,20 +187,13 @@ macro j(expr)
             :_setindex!,
             esc(lhs.args[1]),
             esc(rhs),
-            esc(:(f.sizes)),
+            esc(:f),
             esc(lhs.args[2]),
             esc(:j),
         )
     elseif Meta.isexpr(expr, :ref) && length(expr.args) == 2
         arr, idx = expr.args
-        return Expr(
-            :call,
-            :_getindex,
-            esc(arr),
-            esc(:(f.sizes)),
-            esc(idx),
-            esc(:j),
-        )
+        return Expr(:call, :_getindex, esc(arr), esc(:f), esc(idx), esc(:j))
     else
         error("Unsupported expression `$expr`")
     end
@@ -500,16 +396,13 @@ function _sum_dims_shape(
     nodes,
     children_arr,
     children_indices,
-    block_shapes,
-    const_values,
+    constants,
 )
     @assert length(children_indices) == 2 "`sum_dims` expects (array, dims_vector)"
     arr_id = children_arr[first(children_indices)]
     dims_id = children_arr[first(children_indices)+1]
     @assert nodes[dims_id].type == NODE_VALUE_BLOCK "`sum_dims` requires constant dims (NODE_VALUE_BLOCK)"
-    dims_len = prod(block_shapes[dims_id])
-    start = nodes[dims_id].index
-    dims_vec = const_values[(start-1) .+ (1:dims_len)]
+    dims_vec = constants[nodes[dims_id].index]
     in_ndims = sizes.ndims[arr_id]
     return map(1:in_ndims) do d
         return d in dims_vec ? 1 : _size(sizes, arr_id, d)
@@ -537,7 +430,7 @@ function _infer_sizes(
     nodes::Vector{Node},
     adj::SparseArrays.SparseMatrixCSC{Bool,Int},
     block_shapes::Dict{Int,Vector{Int}},
-    const_values::AbstractVector, # Needed for sum(_; dims)
+    constants::Vector{Any},
     operators,
 )
     sizes = Sizes(
@@ -549,11 +442,11 @@ function _infer_sizes(
     children_arr = SparseArrays.rowvals(adj)
     for k in length(nodes):-1:1
         node = nodes[k]
-        # Block leaves carry their shape in `block_shapes`; they're 2D (m, n)
-        # by construction.
-        if node.type == NODE_VARIABLE_BLOCK ||
-           node.type == NODE_VALUE_BLOCK ||
-           node.type == NODE_MOI_VARIABLE_BLOCK
+        if node.type == NODE_VALUE_BLOCK
+            _add_size!(sizes, k, size(constants[node.index]))
+            continue
+        elseif node.type == NODE_VARIABLE_BLOCK ||
+               node.type == NODE_MOI_VARIABLE_BLOCK
             _add_size!(sizes, k, block_shapes[k])
             continue
         end
@@ -597,8 +490,7 @@ function _infer_sizes(
                 nodes,
                 children_arr,
                 children_indices,
-                block_shapes,
-                const_values,
+                constants,
             )
         else
             # Pass shape views directly — no Tuple/Vector conversion. The
@@ -614,7 +506,9 @@ function _infer_sizes(
         _add_size!(sizes, k, out_sz)
     end
     for k in eachindex(nodes)
-        sizes.storage_offset[k+1] = sizes.storage_offset[k] + _length(sizes, k)
+        sizes.storage_offset[k+1] =
+            sizes.storage_offset[k] +
+            (nodes[k].type == NODE_VALUE_BLOCK ? 0 : _length(sizes, k))
     end
     return sizes
 end
@@ -627,6 +521,9 @@ struct _SubexpressionStorage{T<:Real,S<:AbstractVector{T}}
     forward_storage::S
     partials_storage::S
     reverse_storage::S
+    # Shaped operands for array kernels. Constants appear only in primals.
+    primals::Vector{Any}
+    adjoints::Vector{Any}
     partials_storage_ϵ::Vector{Float64}
     linearity::Linearity
     # ChainRules pullbacks captured during the forward pass, keyed by node
@@ -639,34 +536,25 @@ struct _SubexpressionStorage{T<:Real,S<:AbstractVector{T}}
         nodes::Vector{Node},
         adj::SparseArrays.SparseMatrixCSC{Bool,Int},
         const_values::Vector{T},
+        constants::Vector{Any},
         block_shapes::Dict{Int,Vector{Int}},
         partials_storage_ϵ::Vector{Float64},
         linearity::Linearity,
         operators = nothing,
         ::Type{S} = Vector{T},
     ) where {T<:Real,S<:AbstractVector{T}}
-        sizes = _infer_sizes(nodes, adj, block_shapes, const_values, operators)
+        sizes = _infer_sizes(nodes, adj, block_shapes, constants, operators)
         N = _length(sizes)
-        # Pre-load all constants (value blocks and individual `NODE_VALUE`
-        # scalars like exponents or constant divisors) into a host buffer here,
-        # then bulk-copy to `forward_storage` once. With a `CuVector` backing
-        # `S`, this avoids a per-call `cuMemcpyHtoDAsync` for every scalar
-        # `NODE_VALUE` in `_forward_eval` — those scalar setindex writes show
-        # up as dozens of microseconds of host launch overhead per gradient
-        # call. Variable nodes are still loaded per-call.
+        # Upload scalar coefficients together when the tape is on a device.
         cpu_buffer = zeros(T, N)
         for k in 1:length(nodes)
             node = nodes[k]
-            if node.type == NODE_VALUE_BLOCK
-                j = sizes.storage_offset[k] + 1
-                len = _length(sizes, k)
-                cpu_buffer[j:(j+len-1)] .=
-                    view(const_values, (node.index):(node.index+len-1))
-            elseif node.type == NODE_VALUE
+            if node.type == NODE_VALUE
                 cpu_buffer[sizes.storage_offset[k]+1] = const_values[node.index]
             end
         end
         forward_storage = convert(S, cpu_buffer)
+        reverse_storage = fill!(S(undef, N), zero(T))
         return new{T,S}(
             nodes,
             adj,
@@ -674,10 +562,18 @@ struct _SubexpressionStorage{T<:Real,S<:AbstractVector{T}}
             const_values,
             forward_storage,
             fill!(S(undef, N), zero(T)),  # partials_storage,
-            fill!(S(undef, N), zero(T)),  # reverse_storage,
+            reverse_storage,
+            _operand_views(forward_storage, sizes, nodes, constants),
+            _operand_views(reverse_storage, sizes, nodes, nothing),
             partials_storage_ϵ,
             linearity,
             Dict{Int,Any}(),
         )
     end
+end
+
+_adapt_constant(storage, c) = c
+_adapt_constant(::Vector, c::Array) = c
+function _adapt_constant(storage::AbstractVector{T}, c::Array) where {T}
+    return copyto!(similar(storage, T, size(c)), c)
 end

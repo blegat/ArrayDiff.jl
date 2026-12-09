@@ -627,7 +627,7 @@ function test_broadcast_nonsquare_matrix()
         @test sizes.ndims == [0, 2, 2, 2]
         @test sizes.size == [2, 3, 2, 3, 2, 3]
         @test sizes.size_offset == [6, 4, 2, 0]
-        @test sizes.storage_offset == [0, 1, 7, 13, 19]
+        @test sizes.storage_offset == [0, 1, 7, 13, op == :* ? 19 : 13]
         @test val ≈ LinearAlgebra.norm(ref_mat)
         ref_g = if op == :+
             vec(W_val .+ Y) ./ LinearAlgebra.norm(ref_mat)
@@ -890,6 +890,12 @@ function test_chainrules_forward_products()
         JuMP.moi_function(total(a, a, result)),
         MOI.LessThan(0.0),
     )
+    weights = [3.0, -1.0]
+    ArrayDiff.add_constraint(
+        ad,
+        JuMP.moi_function(total(a, a, weights)),
+        MOI.LessThan(0.0),
+    )
     ev = ArrayDiff.Evaluator(ad, mode, index.(all_variables(model)))
     MOI.initialize(ev, [:JacVec])
     X = [2.0, -1.0, 0.5, 3.0]
@@ -902,9 +908,10 @@ function test_chainrules_forward_products()
         scale_shift_calls[] = 0
         @test ArrayDiff.eval_residual_jprod!(ev, zeros(2), X, v) == expected
         @test scale_shift_calls[] == 1 + length(x0)
-        product = zeros(1)
+        product = zeros(2)
         MOI.eval_constraint_jacobian_product(ev, product, X, v)
-        @test only(product) == da * sum(pair_products(z)) + a0 * sum(expected)
+        @test product[1] == da * sum(pair_products(z)) + a0 * sum(expected)
+        @test product[2] == da * sum(weights)
     end
     return
 end
@@ -1580,19 +1587,13 @@ function _grad_with_sentinel(model, loss, x_in)
     return expr, g, sentinel
 end
 
-function _assert_value_block_slots_preserved(expr, sentinel)
-    const_ks =
-        findall(node -> node.type == ArrayDiff.NODE_VALUE_BLOCK, expr.nodes)
-    @test !isempty(const_ks)
-    for k in const_ks
-        rng = ArrayDiff._storage_range(expr.sizes, k)
-        @test all(==(sentinel), expr.reverse_storage[rng])
-    end
+function _assert_constant_storage(expr, X)
+    k = only(findall(n -> n.type == ArrayDiff.NODE_VALUE_BLOCK, expr.nodes))
+    @test expr.primals[k] === X
+    @test isempty(ArrayDiff._storage_range(expr.sizes, k))
     return
 end
 
-# `W * X` with `X` a constant matrix. `_matmul_reverse!` must skip the gradient
-# w.r.t. `X`, leaving its `reverse_storage` slot at the pre-filled sentinel.
 function test_matmul_constant_rhs_skips_reverse_write()
     m, n = 2, 3
     X = [0.4 -0.2 0.1; -0.3 0.5 0.2; 0.1 0.1 -0.4]
@@ -1600,13 +1601,12 @@ function test_matmul_constant_rhs_skips_reverse_write()
     model = Model()
     @variable(model, W[1:m, 1:n], container = ArrayDiff.ArrayOfVariables)
     loss = sum((W * X) .^ 2)
-    expr, g, sentinel = _grad_with_sentinel(model, loss, vec(W_val))
+    expr, g, _ = _grad_with_sentinel(model, loss, vec(W_val))
     @test g ≈ vec(2 * (W_val * X) * X')
-    _assert_value_block_slots_preserved(expr, sentinel)
+    _assert_constant_storage(expr, X)
     return
 end
 
-# `X * W` with `X` a constant matrix. Same check on the left-operand branch.
 function test_matmul_constant_lhs_skips_reverse_write()
     a, b, c = 2, 3, 4
     X = [0.4 -0.2 0.1; -0.3 0.5 0.2]
@@ -1618,9 +1618,9 @@ function test_matmul_constant_lhs_skips_reverse_write()
     model = Model()
     @variable(model, W[1:b, 1:c], container = ArrayDiff.ArrayOfVariables)
     loss = sum((X * W) .^ 2)
-    expr, g, sentinel = _grad_with_sentinel(model, loss, vec(W_val))
+    expr, g, _ = _grad_with_sentinel(model, loss, vec(W_val))
     @test g ≈ vec(2 * X' * (X * W_val))
-    _assert_value_block_slots_preserved(expr, sentinel)
+    _assert_constant_storage(expr, X)
     return
 end
 
