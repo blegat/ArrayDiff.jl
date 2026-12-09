@@ -22,14 +22,16 @@ function JuMP.moi_function(
     return JuMP.moi_function(x)
 end
 
-JuMP.moi_function(x::Array{<:Real}) = x
+JuMP.moi_function(x::AbstractArray{<:Real}) = x
 
 function JuMP.check_belongs_to_model(
     x::GenericArrayExpr,
     model::JuMP.AbstractModel,
 )
     for arg in x.args
-        JuMP.check_belongs_to_model(arg, model)
+        if !(arg isa AbstractArray{<:Real})
+            JuMP.check_belongs_to_model(arg, model)
+        end
     end
     return
 end
@@ -43,3 +45,39 @@ function JuMP.check_belongs_to_model(
     end
     return
 end
+
+# ── Vector constraints over array expressions ────────────────────────────────
+#
+# `@constraint(model, expr in set)` where `expr` is an `AbstractJuMPArray`
+# (e.g. a vectorized residual `Pg .- Pd .- ...`) and `set` is a vector set
+# (`MOI.Zeros`, `MOI.Nonnegatives`, `MOI.Nonpositives`). JuMP's default
+# `VectorConstraint` scalarizes the function (`func[idx]` for each index),
+# which our array expressions deliberately don't support. Instead we keep the
+# expression whole: `moi_function` turns it into a single
+# `ArrayNonlinearFunction`, preserving the vectorized structure end-to-end.
+#
+# Relies on JuMP #3451 (`moi_function`/`_is_real` over `AbstractArray`).
+
+struct _ArrayVectorConstraint{F<:AbstractJuMPArray,S<:MOI.AbstractVectorSet} <:
+       JuMP.AbstractConstraint
+    func::F
+    set::S
+end
+
+function JuMP.build_constraint(
+    _error::Function,
+    func::AbstractJuMPArray,
+    set::MOI.AbstractVectorSet,
+)
+    n = length(func)
+    if n != MOI.dimension(set)
+        _error(
+            "Dimension of the function ($n) does not match the dimension of " *
+            "the set ($(MOI.dimension(set))).",
+        )
+    end
+    return _ArrayVectorConstraint(func, set)
+end
+
+# JuMP's generic constraint methods use the stored function and set.
+JuMP.shape(::_ArrayVectorConstraint) = JuMP.VectorShape()

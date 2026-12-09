@@ -42,16 +42,41 @@ function _forward!(
     return
 end
 
-function _forward!(::typeof(Base.broadcasted), ::typeof(tanh), f, k, child::Int)
+function _forward!(
+    ::typeof(Base.broadcasted),
+    op::Union{
+        typeof(tanh),
+        typeof(sin),
+        typeof(cos),
+        typeof(exp),
+        typeof(sqrt),
+        typeof(log),
+    },
+    f,
+    k,
+    child::Int,
+)
     out = _view_linear(f.forward_storage, f.sizes, k)
     if _is_object(f, child)
-        out .= tanh.(vec(f.primals[child]))
+        out .= op.(vec(f.primals[child]))
         return
     end
     inp = _view_linear(f.forward_storage, f.sizes, child)
-    out .= tanh.(inp)
     partials = _view_linear(f.partials_storage, f.sizes, child)
-    partials .= one(eltype(out)) .- out .* out
+    out .= op.(inp)
+    if op === tanh
+        partials .= one(eltype(out)) .- out .* out
+    elseif op === sin
+        partials .= cos.(inp)
+    elseif op === cos
+        partials .= .-sin.(inp)
+    elseif op === exp
+        partials .= out
+    elseif op === sqrt
+        partials .= inv.(2 .* out)
+    else
+        partials .= inv.(inp)
+    end
     return
 end
 
