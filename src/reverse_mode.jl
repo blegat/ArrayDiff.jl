@@ -129,7 +129,7 @@ function _forward_eval(
     end
     for k in length(f.nodes):-1:1
         node = f.nodes[k]
-        children = view(children_arr, SparseArrays.nzrange(f.adj, k))
+        children = @inbounds view(children_arr, SparseArrays.nzrange(f.adj, k))
         # Storage index if scalar
         j = last(_storage_range(f.sizes, k))
         if node.type == NODE_VARIABLE

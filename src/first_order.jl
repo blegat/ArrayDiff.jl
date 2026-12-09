@@ -58,6 +58,22 @@ end
 # Scalar and elementwise operators store the diagonal of each local
 # Jacobian in partials_storage. A zero adjoint masks a nonfinite partial.
 function _reverse_diagonal!(f, k, children)
+    if f.reverse_storage isa Vector && f.sizes.ndims[k] == 0
+        rev_parent = @s f.reverse_storage[k]
+        for child in children
+            if _is_object(f, child)
+                continue
+            end
+            @assert f.sizes.ndims[child] == 0
+            partial = @s f.partials_storage[child]
+            @s f.reverse_storage[child] = ifelse(
+                rev_parent == 0 && !isfinite(partial),
+                rev_parent,
+                rev_parent * partial,
+            )
+        end
+        return
+    end
     rev_parent = _view_linear(f.reverse_storage, f.sizes, k)
     for child in children
         if _is_object(f, child)
@@ -141,13 +157,18 @@ function _forward!(::typeof(*), f, k, children::AbstractVector)
         @assert length(children) == 2
         ix1, ix2 = children
         _mul!(f.primals[k], f.primals[ix1], f.primals[ix2])
+    elseif length(children) == 2
+        lhs, rhs = children
+        a, b = (@s f.forward_storage[lhs]), (@s f.forward_storage[rhs])
+        @s f.forward_storage[k] = a * b
+        @s f.partials_storage[lhs] = b
+        @s f.partials_storage[rhs] = a
     else
         tmp_prod = one(T)
         for ix in children
             tmp_prod *= @s f.forward_storage[ix]
         end
-        if tmp_prod == zero(T) || length(children) <= 2
-            # Avoid division by zero and rounding (x * y) / y for binary *.
+        if tmp_prod == zero(T) || length(children) <= 1
             for ix in children
                 prod_others = one(T)
                 for other in children

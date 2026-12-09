@@ -841,6 +841,24 @@ function test_constant_array_operations()
     return
 end
 
+function test_scalar_product_with_zero_dimensional_constant()
+    x = MOI.VariableIndex(1)
+    c = fill(3.0)
+    for S in (Vector{Float64}, SparseArrays.SparseVector{Float64,Int})
+        mode = ArrayDiff.Mode{S}()
+        model = ArrayDiff.model(mode)
+        ArrayDiff.set_objective(model, :($x * $c))
+        evaluator = ArrayDiff.Evaluator(model, mode, [x])
+        MOI.initialize(evaluator, [:Grad])
+        v = [2.0]
+        g = zeros(1)
+        @test MOI.eval_objective(evaluator, v) == 6.0
+        MOI.eval_objective_gradient(evaluator, g, v)
+        @test g == [3.0]
+    end
+    return
+end
+
 function test_constant_on_alternative_storage()
     mode = ArrayDiff.Mode{SparseArrays.SparseVector{Float32,Int}}()
     model = ArrayDiff.model(mode)

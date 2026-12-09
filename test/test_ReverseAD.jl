@@ -26,6 +26,26 @@ function runtests()
     return
 end
 
+function test_scalar_products_after_input_change()
+    x, y, z = MOI.VariableIndex.(1:3)
+    model = ArrayDiff.Model()
+    ArrayDiff.set_objective(model, :($x * $y + $x * $y * $z))
+    evaluator = ArrayDiff.Evaluator(model, ArrayDiff.Mode(), [x, y, z])
+    MOI.initialize(evaluator, [:Grad, :Hess])
+    structure = MOI.hessian_objective_structure(evaluator)
+    H = zeros(length(structure))
+    g = zeros(3)
+    for v in ([0.0, 3.0, 2.0], [4.0, 0.0, 3.0], [2.0, -3.0, 4.0])
+        a, b, c = v
+        MOI.eval_hessian_objective(evaluator, H, v)
+        expected = [0 1+c b; 1+c 0 a; b a 0]
+        @test H == [expected[i, j] for (i, j) in structure]
+        MOI.eval_objective_gradient(evaluator, g, v)
+        @test g == [b * (1 + c), a * (1 + c), a * b]
+    end
+    return
+end
+
 function test_objective_quadratic_univariate()
     x = MOI.VariableIndex(1)
     model = ArrayDiff.Model()
