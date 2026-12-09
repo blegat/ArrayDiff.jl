@@ -580,7 +580,7 @@ struct _SubexpressionStorage{T<:Real,S<:AbstractVector{T}}
 end
 
 _adapt_constant(storage, c) = c
-_adapt_constant(::Vector, c::Array) = c
+_adapt_constant(::Vector{T}, c::Array{T}) where {T} = c
 function _adapt_constant(storage::AbstractVector{T}, c::Array) where {T}
     return copyto!(similar(storage, T, size(c)), c)
 end
