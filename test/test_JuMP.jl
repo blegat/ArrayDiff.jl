@@ -890,6 +890,12 @@ function test_chainrules_forward_products()
         JuMP.moi_function(total(a, a, result)),
         MOI.LessThan(0.0),
     )
+    weights = [3.0, -1.0]
+    ArrayDiff.add_constraint(
+        ad,
+        JuMP.moi_function(total(a, a, weights)),
+        MOI.LessThan(0.0),
+    )
     ev = ArrayDiff.Evaluator(ad, mode, index.(all_variables(model)))
     MOI.initialize(ev, [:JacVec])
     X = [2.0, -1.0, 0.5, 3.0]
@@ -902,9 +908,10 @@ function test_chainrules_forward_products()
         scale_shift_calls[] = 0
         @test ArrayDiff.eval_residual_jprod!(ev, zeros(2), X, v) == expected
         @test scale_shift_calls[] == 1 + length(x0)
-        product = zeros(1)
+        product = zeros(2)
         MOI.eval_constraint_jacobian_product(ev, product, X, v)
-        @test only(product) == da * sum(pair_products(z)) + a0 * sum(expected)
+        @test product[1] == da * sum(pair_products(z)) + a0 * sum(expected)
+        @test product[2] == da * sum(weights)
     end
     return
 end

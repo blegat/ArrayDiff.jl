@@ -826,6 +826,35 @@ function test_constant_residual()
     return
 end
 
+function test_constant_array_operations()
+    c = [0.25, -2.0]
+    x = ArrayDiff.ArrayOfContiguousVariables{1}(0, (2,))
+    model = ArrayDiff.Model()
+    ArrayDiff.set_residual!(model, :(tanh.($c) .+ $c .^ 3 .+ sum($c) .* $x))
+    ev = ArrayDiff.Evaluator(model, ArrayDiff.Mode(), MOI.VariableIndex.(1:2))
+    MOI.initialize(ev, [:JacVec])
+    X, v, w = [3.0, -1.0], [1.0, 4.0], [-2.0, 3.0]
+    @test ArrayDiff.eval_residual!(ev, zeros(2), X) ≈
+          tanh.(c) .+ c .^ 3 .+ sum(c) .* X
+    @test ArrayDiff.eval_residual_jprod!(ev, zeros(2), X, v) ≈ sum(c) .* v
+    @test ArrayDiff.eval_residual_jtprod!(ev, zeros(2), X, w) ≈ sum(c) .* w
+    return
+end
+
+function test_constant_on_alternative_storage()
+    mode = ArrayDiff.Mode{SparseArrays.SparseVector{Float32,Int}}()
+    model = ArrayDiff.model(mode)
+    A = [1 0; 3 2]
+    ArrayDiff.set_residual!(model, A)
+    ev = ArrayDiff.Evaluator(model, mode, MOI.VariableIndex[])
+    MOI.initialize(ev, [:JacVec])
+    stored = only(ev.backend.residual.expr.primals)
+    @test stored isa SparseArrays.SparseMatrixCSC{Float32,Int}
+    @test stored == A
+    @test ArrayDiff.eval_residual!(ev, zeros(Float32, 4), Float32[]) == vec(A)
+    return
+end
+
 function test_model_typed_float32_parse_value()
     model = ArrayDiff.Model{Float32}()
     x = MOI.VariableIndex(1)
@@ -933,12 +962,20 @@ function test_array_jacobian_products()
     x = MOI.VariableIndex.(1:4)
     a, b = x
     A = ArrayDiff.ArrayOfContiguousVariables{2}(0, (2, 2))
+    B = [1.0 -3.0; 2.0 0.5]
+    c = 2:3
+    tensor = ArrayDiff.ArrayOfContiguousVariables{3}(0, (2, 1, 2))
+    weights = reshape([0.5, -2.0], 1, 1, 2)
     col = :([2.0, -0.5])
     row = :([1.0 2.0])
     # Check the two public products against each other and an independent
     # directional finite difference. Use nonsymmetric matrices and seeds.
     for expr in (
         :($A * $A),
+        :(($B * $A) * $B),
+        :(hcat($c, [$a, $b])),
+        :(dot($c, [$a, $b])),
+        :($tensor .* $weights),
         :(($A .+ $col) .* ($row .- $A) ./ ($A .+ 0.5)),
         :(tanh.($A .^ 2) .+ sin.($A .^ 3) .- $A .^ 1),
         ArrayDiff.ArrayNonlinearFunction(
