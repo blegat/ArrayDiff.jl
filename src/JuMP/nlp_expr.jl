@@ -20,7 +20,3 @@ end
 Base.size(expr::GenericArrayExpr) = expr.size
 
 JuMP.variable_ref_type(::Type{GenericArrayExpr{V,N}}) where {V,N} = V
-
-JuMP._is_real(::GenericArrayExpr) = true
-
-JuMP._is_real(::AbstractArray{<:Real}) = true
