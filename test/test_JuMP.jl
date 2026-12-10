@@ -1703,19 +1703,6 @@ function test_array_variable_values()
     return
 end
 
-function test_binary_add_sub_mul_broadcast()
-    model = Model()
-    @variable(model, x[1:2], container = ArrayDiff.ArrayOfVariables)
-    offset = [1.0, 3.0]
-    for (op, head) in ((JuMP._MA.add_mul, :+), (JuMP._MA.sub_mul, :-))
-        f = JuMP.moi_function(op.(x, offset))
-        @test f.head == head
-        @test f.broadcasted
-        @test f.args == Any[JuMP.moi_function(x), offset]
-    end
-    return
-end
-
 # A vector set whose dimension disagrees with the expression is rejected.
 function test_vector_constraint_dimension()
     model = Model()

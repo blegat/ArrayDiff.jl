@@ -42,7 +42,7 @@ end
 # matrix-vector product would silently scalarize the (indexable)
 # `ArrayOfVariables` into a `Vector{AffExpr}`, defeating the vectorization.
 # Route it back to the whole-array product.
-function JuMP._MA.operate(
+function MA.operate(
     ::typeof(*),
     A::AbstractMatrix{<:Real},
     x::AbstractJuMPArray,
@@ -66,17 +66,6 @@ function _broadcast(::Type{V}, op::Function, args...) where {V}
         op,
         Any[args...],
     )
-end
-
-# Before MutableArithmetics 1.9, JuMP's dotted sums and differences reach
-# broadcast as binary add_mul and sub_mul calls.
-function _broadcast(
-    ::Type{V},
-    op::Union{typeof(JuMP._MA.add_mul),typeof(JuMP._MA.sub_mul)},
-    x,
-    y,
-) where {V}
-    return _broadcast(V, JuMP._MA.add_sub_op(op), x, y)
 end
 
 function Base.broadcasted(op::Function, x::AbstractJuMPArray)
