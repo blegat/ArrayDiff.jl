@@ -39,7 +39,7 @@ end
 function parse_expression(
     data::Model,
     expr::Expression,
-    x::ArrayOfContiguousVariables,
+    x::GenOpt.ContiguousArrayOfVariables,
     parent_index::Int,
 )
     return _parse_moi_stack(data, expr, x, parent_index)
@@ -146,13 +146,13 @@ function _parse_moi_stack!(
     return
 end
 
-# ── ArrayOfContiguousVariables ───────────────────────────────────────────────────
+# ── GenOpt.ContiguousArrayOfVariables ─────────────────────────────────────────
 
 function _parse_moi_stack!(
     ::Vector{Tuple{Int,Any}},
     ::Model,
     expr::Expression,
-    x::ArrayOfContiguousVariables,
+    x::GenOpt.ContiguousArrayOfVariables,
     parent_index::Int,
 )
     # Emit a single block node. The block represents the contiguous range of

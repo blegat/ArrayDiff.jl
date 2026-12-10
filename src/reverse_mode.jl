@@ -145,7 +145,7 @@ function _forward_eval(
         elseif node.type == NODE_VARIABLE_BLOCK
             # Contiguous-to-contiguous copy from `x` into the tape: on CPU a
             # `copyto!`, on GPU a single `cudaMemcpy`. This is the fast path
-            # for matrix variables from `ArrayOfContiguousVariables{2}`.
+            # for matrix variables from `GenOpt.ContiguousArrayOfVariables{2}`.
             tape_range = _storage_range(f.sizes, k)
             len = length(tape_range)
             input_range = node.index:(node.index+len-1)
