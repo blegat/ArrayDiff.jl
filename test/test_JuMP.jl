@@ -5,6 +5,7 @@ using Test
 using JuMP
 using ArrayDiff
 import ChainRulesCore
+import GenOpt
 import LinearAlgebra
 import MathOptInterface as MOI
 
@@ -1648,6 +1649,65 @@ function test_matmul_both_variables_overwrites_reverse()
         rng = ArrayDiff._storage_range(expr.sizes, k)
         @test !any(==(sentinel), expr.reverse_storage[rng])
     end
+    return
+end
+
+# `@constraint(model, expr in set)` over a vectorized array expression keeps the
+# function whole as an `ArrayNonlinearFunction` (no scalarization). Relies on
+# JuMP #3451 allowing `AbstractArray` in nonlinear expressions.
+function test_vector_constraint()
+    n = 3
+    model = Model()
+    @variable(model, x[1:n], container = ArrayDiff.ArrayOfVariables)
+    D = LinearAlgebra.Diagonal([2.0, 3.0, 4.0])
+    offset = [1.0, 2.0, 3.0]
+    nonlinear = sin.(x)
+    c1 = @constraint(model, D * x .- offset in MOI.Zeros(n))
+    c2 = @constraint(model, nonlinear .+ offset in MOI.Zeros(n))
+    types = MOI.get(model, MOI.ListOfConstraintTypesPresent())
+    @test (ArrayDiff.ArrayNonlinearFunction{1}, MOI.Zeros) in types
+    b = JuMP.backend(model)
+    F = ArrayDiff.ArrayNonlinearFunction{1}
+    @test MOI.get(b, MOI.NumberOfConstraints{F,MOI.Zeros}()) == 2
+    fs = [MOI.get(b, MOI.ConstraintFunction(), index(c)) for c in (c1, c2)]
+    # Each constraint kept its whole vectorized structure (not scalarized).
+    @test all(f isa F for f in fs)
+    @test all(f.size == (n,) for f in fs)
+    @test fs[1].head == :-
+    @test fs[1].args[1].head == :*
+    @test fs[1].args[1].args[1] === D
+    @test fs[2].head == :+
+    @test fs[2].args[1].head == :sin
+    other = Model()
+    @test_throws JuMP.VariableNotOwned @constraint(
+        other,
+        nonlinear in MOI.Zeros(n)
+    )
+    return
+end
+
+function test_array_variable_values()
+    mock = MOI.Utilities.MockOptimizer(MOI.Utilities.Model{Float64}())
+    model = Model(() -> mock)
+    @variable(model, preceding)
+    @variable(model, x[1:2, 1:2], container = GenOpt.ArrayOfVariables)
+    MOI.Utilities.set_mock_optimize!(
+        mock,
+        m -> MOI.Utilities.mock_optimize!(m, [9.0, 1.0, 2.0, 3.0, 4.0]),
+    )
+    optimize!(model)
+    @test value.(x) == [1.0 3.0; 2.0 4.0]
+    @test x[CartesianIndex(1, 2)] == x[3]
+    @test JuMP.moi_function(model, x) ==
+          GenOpt.ContiguousArrayOfVariables(1, (2, 2))
+    return
+end
+
+# A vector set whose dimension disagrees with the expression is rejected.
+function test_vector_constraint_dimension()
+    model = Model()
+    @variable(model, x[1:3], container = ArrayDiff.ArrayOfVariables)
+    @test_throws ErrorException @constraint(model, x .- 1.0 in MOI.Zeros(2))
     return
 end
 

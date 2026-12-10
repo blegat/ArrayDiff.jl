@@ -2,10 +2,10 @@ function _matmul(::Type{V}, A, B) where {V}
     return GenericMatrixExpr{V}(:*, Any[A, B], (size(A, 1), size(B, 2)), false)
 end
 
-function Base.:(*)(A::AbstractJuMPMatrix, B::Matrix)
+function Base.:(*)(A::AbstractJuMPMatrix, B::AbstractMatrix)
     return _matmul(JuMP.variable_ref_type(A), A, B)
 end
-function Base.:(*)(A::Matrix, B::AbstractJuMPMatrix)
+function Base.:(*)(A::AbstractMatrix, B::AbstractJuMPMatrix)
     return _matmul(JuMP.variable_ref_type(B), A, B)
 end
 function Base.:(*)(A::AbstractJuMPMatrix, B::AbstractJuMPMatrix)
@@ -18,16 +18,36 @@ function _matvec(::Type{V}, A, b) where {V}
     return GenericArrayExpr{V,1}(:*, Any[A, b], (size(A, 1),), false)
 end
 
-function Base.:(*)(A::AbstractJuMPMatrix, b::Vector)
+function Base.:(*)(A::AbstractJuMPMatrix, b::AbstractVector)
     return _matvec(JuMP.variable_ref_type(A), A, b)
 end
 
-function Base.:(*)(A::Matrix, b::AbstractJuMPVector{T}) where {T}
+function Base.:(*)(A::AbstractMatrix, b::AbstractJuMPVector{T}) where {T}
+    return _matvec(JuMP.variable_ref_type(b), A, b)
+end
+
+# Disambiguate against `LinearAlgebra.:*(::Diagonal, ::AbstractVector)`.
+function Base.:(*)(
+    A::LinearAlgebra.Diagonal,
+    b::AbstractJuMPVector{T},
+) where {T}
     return _matvec(JuMP.variable_ref_type(b), A, b)
 end
 
 function Base.:(*)(A::AbstractJuMPMatrix, b::AbstractJuMPVector{T}) where {T}
     return _matvec(JuMP.variable_ref_type(A), A, b)
+end
+
+# The JuMP macros rewrite `A * x` into MutableArithmetics calls whose generic
+# matrix-vector product would silently scalarize the (indexable)
+# `ArrayOfVariables` into a `Vector{AffExpr}`, defeating the vectorization.
+# Route it back to the whole-array product.
+function MA.operate(
+    ::typeof(*),
+    A::AbstractMatrix{<:Real},
+    x::AbstractJuMPArray,
+)
+    return A * x
 end
 
 function __broadcast(
@@ -50,6 +70,12 @@ end
 
 function Base.broadcasted(op::Function, x::AbstractJuMPArray)
     return _broadcast(JuMP.variable_ref_type(x), op, x)
+end
+
+# Collect the variable references so `value.(x)` returns solution values
+# with the same shape as `x`.
+function Base.broadcasted(::typeof(JuMP.value), x::ArrayOfVariables)
+    return JuMP.value.(collect(x))
 end
 
 function Base.broadcasted(op::Function, x::AbstractJuMPArray, y::AbstractArray)

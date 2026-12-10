@@ -1,6 +1,7 @@
 # JuMP extension
 
 import JuMP
+import MutableArithmetics as MA
 
 const AbstractJuMPArray = GenOpt.AbstractJuMPArray
 const AbstractJuMPVector = GenOpt.AbstractJuMPVector

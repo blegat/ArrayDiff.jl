@@ -11,9 +11,8 @@ arrays. No actual vectorization node is added to the expression graph.
 
   - `head::Symbol`: the operator (e.g., `:*`, `:tanh`)
   - `args::Vector{Any}`: arguments, which may be `ArrayNonlinearFunction`,
-    `MOI.ScalarNonlinearFunction`, `MOI.VariableIndex`, `Float64`,
-    `Vector{Float64}`, `Matrix{Float64}`, or
-    `GenOpt.ContiguousArrayOfVariables`
+    `MOI.ScalarNonlinearFunction`, `MOI.VariableIndex`, a real scalar or array,
+    or `GenOpt.ContiguousArrayOfVariables`
   - `size::NTuple{N,Int}`: the dimensions of the output array
   - `broadcasted::Bool`: whether this is a broadcasted operation
 """
@@ -36,6 +35,13 @@ function Base.copy(f::ArrayNonlinearFunction{N}) where {N}
         f.broadcasted,
     )
 end
+
+# An `ArrayNonlinearFunction` is always in canonical form (there are no
+# duplicate/zero terms to merge as there would be for an affine function), so
+# `canonicalize!` — called by MOI when a constraint is added to a cache — is a
+# no-op. Without this, adding an `ArrayNonlinearFunction`-in-set constraint to
+# a model errors.
+MOI.Utilities.canonicalize!(f::ArrayNonlinearFunction) = f
 
 # map_indices: remap MOI.VariableIndex values during MOI.copy_to
 function MOI.Utilities.map_indices(
