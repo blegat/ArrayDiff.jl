@@ -280,6 +280,20 @@ function test_parse_moi()
     return
 end
 
+function test_array_objective_linearity()
+    model = Model()
+    @variable(model, x[1:2], container = ArrayDiff.ArrayOfVariables)
+    ad_model = ArrayDiff.Model()
+    ArrayDiff.set_objective(ad_model, JuMP.moi_function(sum(x .^ 2)))
+    expr = something(ad_model.objective)
+    indices = Dict(JuMP.index(x[i]) => i for i in 1:length(x))
+    nodes = ArrayDiff._replace_moi_variables(expr.nodes, indices)
+    adj = ArrayDiff.adjacency_matrix(nodes)
+    linearity = ArrayDiff._classify_linearity(nodes, adj, ArrayDiff.Linearity[])
+    @test first(linearity) == ArrayDiff.NONLINEAR
+    return
+end
+
 function _eval(
     model::JuMP.GenericModel{T},
     func,
