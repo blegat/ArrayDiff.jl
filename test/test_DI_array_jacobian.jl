@@ -10,13 +10,14 @@ import Ipopt
 import LinearAlgebra
 import NLopt
 import SparseArrays
+import SparseConnectivityTracer
 import SparseMatrixColorings as SMC
 
 @testset "Coordinate Jacobians use fixed block patterns" begin
     src = Model()
     @variable(src, unused)
     @variable(src, X[1:2, 1:2], container = ArrayDiff.ArrayOfVariables)
-    A = [0.0 0.0; 2.0 0.0]
+    A = SparseArrays.sparse([0.0 0.0; 2.0 0.0])
     f = JuMP.moi_function(A * X .+ X .^ 2)
     I2 = Matrix{Float64}(LinearAlgebra.I, 2, 2)
     P = SparseArrays.sparse(kron(I2, [1 0; 1 1]) .!= 0)
@@ -25,7 +26,12 @@ import SparseMatrixColorings as SMC
         sparsity_detector = ADTypes.KnownJacobianSparsityDetector(P),
         coloring_algorithm = SMC.GreedyColoringAlgorithm(),
     )
-    for ad in (DI.AutoForwardDiff(), sparse_ad)
+    traced_ad = DI.AutoSparse(
+        DI.AutoForwardDiff();
+        sparsity_detector = SparseConnectivityTracer.TracerSparsityDetector(),
+        coloring_algorithm = SMC.GreedyColoringAlgorithm(),
+    )
+    for ad in (DI.AutoForwardDiff(), sparse_ad, traced_ad)
         mode = ArrayDiff.DifferentiationBackend(ad)
         m = MOI.Nonlinear.model(mode)
         vars = MOI.add_variables(m, 5)
@@ -38,7 +44,7 @@ import SparseMatrixColorings as SMC
         e = MOI.Nonlinear.Evaluator(m, mode, reverse(vars))
         MOI.initialize(e, [:Jac])
         coords = copy(MOI.jacobian_structure(e))
-        @test length(coords) == (ad === sparse_ad ? 7 : 17)
+        @test length(coords) == (ad isa DI.AutoSparse ? 7 : 17)
         @test length(unique(coords)) == length(coords)
         @test (1, 5) in coords
         vals = fill(NaN, length(coords))
@@ -140,7 +146,7 @@ end
         @test value.(x) ≈ [1, 2] atol = 1e-7
         @test objective_value(m) ≈ 5 atol = 1e-7
         if optimizer == NLopt.Optimizer
-            # NLopt implements ConstraintPrimal through MOI.Utilities.eval_variables.
+            # NLopt reads the constraint primal using eval_variables.
             @test MOI.get(unsafe_backend(m), MOI.ConstraintPrimal(), index(c)) ≈
                   zeros(2) atol = 1e-7
         end
