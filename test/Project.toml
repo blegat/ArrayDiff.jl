@@ -29,6 +29,8 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [sources]
 ArrayDiff = {path = ".."}
+# Needs https://github.com/JuliaSmoothOptimizers/NLPModelsJuMP.jl branch bl/optional_jacobian
+NLPModelsJuMP = {url = "https://github.com/JuliaSmoothOptimizers/NLPModelsJuMP.jl", rev = "bl/optional_jacobian"}
 
 [compat]
 NLPModels = "0.21.12"

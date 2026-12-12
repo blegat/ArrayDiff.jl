@@ -186,6 +186,49 @@ function MOI.is_valid(
     return haskey(model.constraints, ConstraintIndex(ci.value))
 end
 
+function MOI.supports_constraint(
+    ::Model,
+    ::Type{<:ArrayNonlinearFunction},
+    ::Type{<:_VectorSet},
+)
+    return true
+end
+function MOI.add_constraint(
+    model::Model,
+    f::ArrayNonlinearFunction,
+    s::_VectorSet,
+)
+    if MOI.output_dimension(f) != MOI.dimension(s)
+        throw(
+            DimensionMismatch(
+                "Function of output dimension $(MOI.output_dimension(f)) " *
+                "does not match the dimension $(MOI.dimension(s)) of the set.",
+            ),
+        )
+    end
+    ci = add_constraint(model, f, s)
+    return MOI.ConstraintIndex{typeof(f),typeof(s)}(ci.value)
+end
+function MOI.is_valid(
+    model::Model,
+    ci::MOI.ConstraintIndex{<:ArrayNonlinearFunction,<:_VectorSet},
+)
+    return haskey(model.constraints, ConstraintIndex(ci.value))
+end
+
+# Rows of the constraint `index`, in the order of `constraint_bounds`.
+function _rows(model::Model, ci::MOI.ConstraintIndex)
+    index = ConstraintIndex(ci.value)
+    offset = 0
+    for (key, constraint) in model.constraints
+        dim = _dimension(constraint.set)
+        if key == index
+            return offset .+ (1:dim)
+        end
+        offset += dim
+    end
+    return throw(MOI.InvalidIndex(ci))
+end
 function MOI.Utilities.rows(
     model::Model,
     ci::MOI.ConstraintIndex{
@@ -193,26 +236,23 @@ function MOI.Utilities.rows(
         <:MOI.AbstractScalarSet,
     },
 )
-    index = ConstraintIndex(ci.value)
-    for (row, key) in enumerate(keys(model.constraints))
-        if key == index
-            return row
-        end
-    end
-    return throw(MOI.InvalidIndex(ci))
+    return only(_rows(model, ci))
+end
+function MOI.Utilities.rows(
+    model::Model,
+    ci::MOI.ConstraintIndex{<:ArrayNonlinearFunction,<:_VectorSet},
+)
+    return _rows(model, ci)
 end
 function MOI.Utilities.constraint_bounds(model::Model{T}) where {T}
-    lower = T[]
-    upper = T[]
-    for constraint in values(model.constraints)
-        bound = _bound(constraint.set)
-        push!(lower, bound.lower)
-        push!(upper, bound.upper)
-    end
-    return MOI.Utilities.Hyperrectangle(lower, upper)
+    bounds = _row_bounds(model)
+    return MOI.Utilities.Hyperrectangle(
+        T[b.lower for b in bounds],
+        T[b.upper for b in bounds],
+    )
 end
 function Nonlinear.constraint_dual_starts(model::Model{T}) where {T}
-    return fill(nothing, length(model.constraints))
+    return fill(nothing, length(_row_bounds(model)))
 end
 
 # Create an ArrayDiff Evaluator from an ArrayDiff Model.

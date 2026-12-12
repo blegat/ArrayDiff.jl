@@ -810,6 +810,86 @@ function test_model_typed_default_is_float64()
     return
 end
 
+function test_vector_constraints()
+    x = GenOpt.ContiguousArrayOfVariables(0, (2,))
+    y = MOI.VariableIndex(3)
+    c = [1.0, -2.0]
+    # x .^ 2 .- c
+    f = ArrayDiff.ArrayNonlinearFunction{1}(
+        :-,
+        Any[
+            ArrayDiff.ArrayNonlinearFunction{1}(:^, Any[x, 2.0], (2,), true),
+            c,
+        ],
+        (2,),
+        true,
+    )
+    # y .* x
+    g = ArrayDiff.ArrayNonlinearFunction{1}(:*, Any[y, x], (2,), true)
+    model = ArrayDiff.Model()
+    @test MOI.is_empty(model)
+    F = ArrayDiff.ArrayNonlinearFunction{1}
+    for S in (MOI.Zeros, MOI.Nonpositives, MOI.Nonnegatives)
+        @test MOI.supports_constraint(model, F, S)
+    end
+    @test !MOI.supports_constraint(model, F, MOI.SecondOrderCone)
+    @test_throws DimensionMismatch MOI.add_constraint(model, f, MOI.Zeros(3))
+    yy = MOI.ScalarNonlinearFunction(:*, Any[y, y])
+    s1 = MOI.add_constraint(model, yy, MOI.LessThan(4.0))
+    v1 = MOI.add_constraint(model, f, MOI.Zeros(2))
+    s2 = MOI.add_constraint(
+        model,
+        MOI.ScalarNonlinearFunction(:+, Any[y]),
+        MOI.GreaterThan(-1.0),
+    )
+    v2 = MOI.add_constraint(model, g, MOI.Nonpositives(2))
+    v3 = MOI.add_constraint(model, g, MOI.Nonnegatives(2))
+    @test !MOI.is_empty(model)
+    @test MOI.is_valid(model, v1)
+    @test MOI.Utilities.rows(model, s1) == 1
+    @test MOI.Utilities.rows(model, v1) == 2:3
+    @test MOI.Utilities.rows(model, s2) == 4
+    @test MOI.Utilities.rows(model, v2) == 5:6
+    @test MOI.Utilities.rows(model, v3) == 7:8
+    @test_throws MOI.InvalidIndex MOI.Utilities.rows(model, typeof(v2)(10))
+    bounds = MOI.Utilities.constraint_bounds(model)
+    @test bounds.lower == [-Inf, 0.0, 0.0, -1.0, -Inf, -Inf, 0.0, 0.0]
+    @test bounds.upper == [4.0, 0.0, 0.0, Inf, 0.0, 0.0, Inf, Inf]
+    @test length(ArrayDiff.Nonlinear.constraint_dual_starts(model)) == 8
+    ev = ArrayDiff.Evaluator(model, ArrayDiff.Mode(), MOI.VariableIndex.(1:3))
+    @test MOI.features_available(ev) == [:Grad, :JacVec, :ExprGraph]
+    MOI.initialize(ev, [:JacVec])
+    X, v = [3.0, -1.0, 2.0], [1.0, 4.0, -2.0]
+    w = [1.0, 2.0, -3.0, 4.0, 5.0, -6.0, 7.0, -8.0]
+    # Jacobian of the rows
+    Jg = [X[3] 0.0 X[1]; 0.0 X[3] X[2]]
+    J = [
+        0.0 0.0 2X[3]
+        2X[1] 0.0 0.0
+        0.0 2X[2] 0.0
+        0.0 0.0 1.0
+        Jg
+        Jg
+    ]
+    out = zeros(8)
+    MOI.eval_constraint(ev, out, X)
+    gX = X[3] .* X[1:2]
+    @test out ≈ [X[3]^2; X[1:2] .^ 2 .- c; X[3]; gX; gX]
+    MOI.eval_constraint_jacobian_product(ev, out, X, v)
+    @test out ≈ J * v
+    Jtw = zeros(3)
+    MOI.eval_constraint_jacobian_transpose_product(ev, Jtw, X, w)
+    @test Jtw ≈ J' * w
+    # The cached reverse pass gives the same result with other multipliers.
+    MOI.eval_constraint_jacobian_transpose_product(ev, Jtw, X, 2w)
+    @test Jtw ≈ 2J' * w
+    @test_throws ErrorException MOI.jacobian_structure(ev)
+    @test_throws ErrorException MOI.eval_constraint_jacobian(ev, zeros(1), X)
+    MOI.empty!(model)
+    @test MOI.is_empty(model)
+    return
+end
+
 function test_constant_residual()
     b = [3.0, -1.0]
     ev = ArrayDiff.evaluator(x -> b, 3)
