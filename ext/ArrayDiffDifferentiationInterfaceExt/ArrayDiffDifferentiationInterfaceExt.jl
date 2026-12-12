@@ -12,16 +12,24 @@ import MathOptInterface as MOI
 
 function ArrayDiff.DifferentiationBackend(
     ad::DI.AbstractADType;
-    hessian_backend = ad,
+    hessian_backend = ADTypes.dense_ad(ad),
+    array_jacobian_backend = ad,
 )
-    jacobian = ad isa DI.AutoForwardDiff ? SharedSeeds(ad) : nothing
-    return ArrayDiff.DifferentiationBackend(ad, hessian_backend, jacobian)
+    gradient = ADTypes.dense_ad(ad)
+    jacobian = gradient isa DI.AutoForwardDiff ? SharedSeeds(gradient) : nothing
+    return ArrayDiff.DifferentiationBackend(
+        gradient,
+        hessian_backend,
+        jacobian,
+        array_jacobian_backend,
+    )
 end
 
 include("colored_jacobian.jl")
 include("model.jl")
 include("kernels.jl")
 include("arrays.jl")
+include("array_jacobian.jl")
 include("evaluator.jl")
 include("shared_jacobian.jl")
 

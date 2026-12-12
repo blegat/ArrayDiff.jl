@@ -12,6 +12,7 @@ struct Evaluator{M} <: MOI.AbstractNLPEvaluator
     objective::Vector{Kernel}
     constraints::Vector{Kernel}
     groups::Vector{Function}
+    array_jacobians::Vector{ArrayJacobian}
     jacobian::Vector{Coordinate}
     hessian::Vector{Coordinate}
 end
@@ -23,15 +24,12 @@ function MOI.Nonlinear.Evaluator(
 )
     columns = Dict(v => i for (i, v) in enumerate(vars))
     array_objective = if _uses_arrays(m.objective, m.operators)
-        _array_block(m.objective, columns, m.operators; residual = false)
+        _array_block(m.objective, columns, m; residual = false)
     end
     arrays = Tuple{UnitRange{Int},ArrayBlock}[]
     for (f, _, rows) in m.constraints
         if _uses_arrays(f, m.operators)
-            push!(
-                arrays,
-                (rows, _array_block(f, columns, m.operators; residual = true)),
-            )
+            push!(arrays, (rows, _array_block(f, columns, m; residual = true)))
         end
     end
     return Evaluator(
@@ -43,6 +41,7 @@ function MOI.Nonlinear.Evaluator(
         Kernel[],
         Kernel[],
         Function[],
+        ArrayJacobian[],
         Coordinate[],
         Coordinate[],
     )
@@ -58,6 +57,7 @@ function _build_kernels!(d, features)
     empty!(d.constraints)
     empty!(d.groups)
     empty!(d.jacobian)
+    empty!(d.array_jacobians)
     slots = Dict{Coordinate,Int}()
     config = (;
         columns = d.columns,
@@ -103,16 +103,21 @@ function _build_kernels!(d, features)
             _prepare_family_jacobian!(d, kernels, rows, slots)
         end
     end
+    if :Jac in features
+        for (rows, b) in d.array_constraints
+            jac = _array_jacobian!(d.jacobian, b, rows, d.mode.array_jacobian)
+            push!(d.array_jacobians, jac)
+        end
+    end
     return
 end
 
 function MOI.features_available(d::Evaluator)
-    features = [:Grad, :JacVec]
-    if isempty(d.array_constraints)
-        push!(features, :Jac)
-        if isnothing(d.array_objective) && !isnothing(d.mode.hessian)
-            push!(features, :Hess)
-        end
+    features = [:Grad, :JacVec, :Jac]
+    if isempty(d.array_constraints) &&
+       isnothing(d.array_objective) &&
+       !isnothing(d.mode.hessian)
+        push!(features, :Hess)
     end
     return features
 end
@@ -274,6 +279,9 @@ function MOI.eval_constraint_jacobian(d::Evaluator, J, x)
         for group in d.groups
             group(J, x)
         end
+    end
+    for jac in d.array_jacobians
+        _eval_array_jacobian!(J, jac, x)
     end
     return
 end

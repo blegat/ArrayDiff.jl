@@ -151,6 +151,24 @@ end
 
 MOI.supports(::Model, ::UserDefinedArrayOperator) = true
 
+function MOI.get(model::Model, attr::UserDefinedArrayOperator)
+    registry = model.operators
+    if attr.arity == 1
+        id = get(registry.univariate_operator_to_id, attr.name, 0)
+        if id <= registry.univariate_user_operator_start
+            return nothing
+        end
+        op = _registered_univariate(registry, id)
+    else
+        id = get(registry.multivariate_operator_to_id, attr.name, 0)
+        if id <= registry.multivariate_user_operator_start
+            return nothing
+        end
+        op = _registered_multivariate(registry, id)
+    end
+    return op isa _ChainRulesOperator && op.N == attr.arity ? op.f : nothing
+end
+
 function MOI.features_available(evaluator::Evaluator)
     features = Symbol[]
     if evaluator.backend !== nothing
