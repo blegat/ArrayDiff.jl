@@ -89,6 +89,24 @@ _square(X::AbstractMatrix) = X .^ 2
     end
 end
 
+@testset "A full matrix block preserves its native storage" begin
+    mode = ArrayDiff.DifferentiationBackend(DI.AutoForwardDiff())
+    m = MOI.Nonlinear.model(mode)
+    vars = MOI.add_variables(m, 4)
+    matrix_loss(X::Matrix) = sum(abs2, X)
+    attr = ArrayDiff.UserDefinedArrayOperator(:matrix_loss; arity = 1)
+    MOI.set(m, attr, matrix_loss)
+    obj = MOI.ScalarNonlinearFunction(:matrix_loss, Any[reshape(vars, 2, 2)])
+    MOI.set(m, MOI.ObjectiveFunction{typeof(obj)}(), obj)
+    MOI.set(m, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+    e = MOI.Nonlinear.Evaluator(m, mode, vars)
+    MOI.initialize(e, [:Grad])
+    x = [0.2, -3.0, 7.0, 1.5]
+    g = zeros(4)
+    MOI.eval_objective_gradient(e, g, x)
+    @test g ≈ 2 .* x
+end
+
 @testset "Constant, empty and dimension-reduced array outputs" begin
     mode = ArrayDiff.DifferentiationBackend(DI.AutoForwardDiff())
     m = MOI.Nonlinear.model(mode)

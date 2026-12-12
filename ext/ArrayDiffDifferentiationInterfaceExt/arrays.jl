@@ -65,6 +65,15 @@ function _lower(v::AbstractArray{MOI.VariableIndex}, slots, operators)
     end
     return _variable_array(indices, size(v))
 end
+# Reshaping the complete input preserves its native array and tangent types.
+function _variable_array(indices::UnitRange, shape)
+    return function (x)
+        if length(indices) == length(x)
+            return reshape(x, shape)
+        end
+        return reshape(view(x, indices), shape)
+    end
+end
 _variable_array(indices, shape) = x -> reshape(view(x, indices), shape)
 function _lower(
     f::Union{MOI.ScalarAffineFunction,MOI.ScalarQuadraticFunction},
