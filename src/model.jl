@@ -1,6 +1,18 @@
 # Largely inspired by MathOptInterface/src/Nonlinear/model.jl
 # Most functions have been copy-pasted and slightly modified to adapt to small changes in OperatorRegistry and Model.
 
+function MOI.is_empty(model::Model)
+    return model.objective === nothing &&
+           model.residual === nothing &&
+           isempty(model.expressions) &&
+           isempty(model.constraints) &&
+           isempty(model.parameters) &&
+           isempty(model.operators.registered_univariate_operators) &&
+           isempty(model.operators.registered_multivariate_operators) &&
+           model.objective_sense == MOI.FEASIBILITY_SENSE &&
+           model.last_constraint_index == 0
+end
+
 function MOI.empty!(model::Model)
     model.objective = nothing
     model.residual = nothing
@@ -29,12 +41,7 @@ end
 function add_constraint(
     model::Model{T},
     func,
-    set::Union{
-        MOI.GreaterThan{T},
-        MOI.LessThan{T},
-        MOI.Interval{T},
-        MOI.EqualTo{T},
-    },
+    set::Union{_ScalarSet{T},_VectorSet},
 ) where {T}
     f = parse_expression(model, func)
     model.last_constraint_index += 1

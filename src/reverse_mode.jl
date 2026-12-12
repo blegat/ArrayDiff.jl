@@ -53,8 +53,11 @@ function _reverse_mode(d::NLPEvaluator, x)
     if d.objective !== nothing
         _reverse_eval(something(d.objective).expr)
     end
-    for con in d.constraints
-        _reverse_eval(con.expr)
+    for (i, con) in enumerate(d.constraints)
+        # Vector constraints have no seed, `J' * w` seeds them with `w`.
+        if !d.is_vector_constraint[i]
+            _reverse_eval(con.expr)
+        end
     end
     # If a JuMP model uses the legacy nonlinear interface, then JuMP constructs
     # a NLPEvaluator at the start of a call to `JuMP.optimize!` and it passes in

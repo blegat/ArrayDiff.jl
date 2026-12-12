@@ -37,6 +37,11 @@ function Base.:(==)(x::Expression, y::Expression)
            x.block_shapes == y.block_shapes
 end
 
+const _ScalarSet{T} =
+    Union{MOI.LessThan{T},MOI.GreaterThan{T},MOI.EqualTo{T},MOI.Interval{T}}
+
+const _VectorSet = Union{MOI.Zeros,MOI.Nonpositives,MOI.Nonnegatives}
+
 """
     struct Constraint
         expression::Expression
@@ -45,21 +50,25 @@ end
             MOI.GreaterThan{Float64},
             MOI.EqualTo{Float64},
             MOI.Interval{Float64},
+            MOI.Zeros,
+            MOI.Nonpositives,
+            MOI.Nonnegatives,
         }
     end
 
 A type to hold information relating to the nonlinear constraint `f(x) in S`,
-where `f(x)` is defined by `.expression`, and `S` is `.set`.
+where `f(x)` is defined by `.expression`, and `S` is `.set`. For a vector set,
+`f(x)` is an array expression with `MOI.dimension(S)` elements, each giving
+one constraint row.
 """
 struct Constraint{T}
     expression::Expression{T}
-    set::Union{
-        MOI.LessThan{T},
-        MOI.GreaterThan{T},
-        MOI.EqualTo{T},
-        MOI.Interval{T},
-    }
+    set::Union{_ScalarSet{T},_VectorSet}
 end
+
+_dimension(::MOI.AbstractScalarSet) = 1
+
+_dimension(set::_VectorSet) = MOI.dimension(set)
 
 """
     ParameterIndex
@@ -295,7 +304,7 @@ object.
 """
 function MOI.NLPBlockData(evaluator::Evaluator)
     return MOI.NLPBlockData(
-        [_bound(c.set) for (_, c) in evaluator.model.constraints],
+        _row_bounds(evaluator.model),
         evaluator,
         evaluator.model.objective !== nothing,
     )
@@ -305,6 +314,17 @@ _bound(s::MOI.LessThan) = MOI.NLPBoundsPair(-Inf, s.upper)
 _bound(s::MOI.GreaterThan) = MOI.NLPBoundsPair(s.lower, Inf)
 _bound(s::MOI.EqualTo) = MOI.NLPBoundsPair(s.value, s.value)
 _bound(s::MOI.Interval) = MOI.NLPBoundsPair(s.lower, s.upper)
+_bound(::MOI.Zeros) = MOI.NLPBoundsPair(0.0, 0.0)
+_bound(::MOI.Nonpositives) = MOI.NLPBoundsPair(-Inf, 0.0)
+_bound(::MOI.Nonnegatives) = MOI.NLPBoundsPair(0.0, Inf)
+
+# The bounds of each row of the constraints of `model`.
+function _row_bounds(model)
+    return MOI.NLPBoundsPair[
+        _bound(c.set) for (_, c) in model.constraints for
+        _ in 1:_dimension(c.set)
+    ]
+end
 
 """
     NLPEvaluator(
@@ -331,6 +351,11 @@ mutable struct NLPEvaluator{
     objective::Union{Nothing,_FunctionStorage{T,S,R}}
     residual::Union{Nothing,_FunctionStorage{T,S,R}}
     constraints::Vector{_FunctionStorage{T,S,R}}
+    # The rows of constraint `i` are `constraint_offsets[i] .+ (1:dim)` where
+    # `dim` is 1 for scalar constraints and the length of the array for vector
+    # constraints.
+    constraint_offsets::Vector{Int}
+    is_vector_constraint::BitVector
     subexpressions::Vector{_SubexpressionStorage{T,S}}
     subexpression_order::Vector{Int}
     constraint_subexpression_order::Vector{Int}
