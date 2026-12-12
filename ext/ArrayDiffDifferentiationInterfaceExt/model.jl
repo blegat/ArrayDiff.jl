@@ -20,10 +20,11 @@ mutable struct Model <: MOI.ModelLike
     constraints::Vector{
         Tuple{MOI.AbstractFunction,MOI.AbstractSet,UnitRange{Int}},
     }
+    operators::Dict{Tuple{Symbol,Int},Function}
     nrows::Int
 end
 
-Model() = Model(MOI.FEASIBILITY_SENSE, nothing, [], 0)
+Model() = Model(MOI.FEASIBILITY_SENSE, nothing, [], Dict(), 0)
 function MOI.Nonlinear.model(::ArrayDiff.DifferentiationBackend)
     return MOI.Nonlinear.ModelWithQuad(MOI.Nonlinear.ModelWithOracles(Model()))
 end
@@ -32,6 +33,7 @@ function MOI.empty!(m::Model)
     m.sense = MOI.FEASIBILITY_SENSE
     m.objective = nothing
     empty!(m.constraints)
+    empty!(m.operators)
     m.nrows = 0
     return
 end
@@ -39,6 +41,7 @@ end
 MOI.supports_incremental_interface(::Model) = true
 function MOI.is_empty(m::Model)
     return isempty(m.constraints) &&
+           isempty(m.operators) &&
            isnothing(m.objective) &&
            m.sense == MOI.FEASIBILITY_SENSE
 end
@@ -75,7 +78,22 @@ const OPERATORS = filter(
         [:<, :<=, :(==), :>=, :>],
     ),
 )
-MOI.get(::Model, ::MOI.ListOfSupportedNonlinearOperators) = copy(OPERATORS)
+function MOI.get(m::Model, ::MOI.ListOfSupportedNonlinearOperators)
+    return union(
+        OPERATORS,
+        ArrayDiff.DEFAULT_MULTIVARIATE_OPERATORS,
+        first.(keys(m.operators)),
+    )
+end
+MOI.supports(::Model, ::ArrayDiff.UserDefinedArrayOperator) = true
+function MOI.set(
+    m::Model,
+    attr::ArrayDiff.UserDefinedArrayOperator,
+    f::Function,
+)
+    m.operators[(attr.name, attr.arity)] = f
+    return
+end
 
 function MOI.supports_constraint(
     ::Model,
@@ -86,7 +104,7 @@ function MOI.supports_constraint(
 end
 function MOI.supports_constraint(
     ::Model,
-    ::Type{<:GenOpt.FunctionGenerator},
+    ::Type{<:Union{GenOpt.FunctionGenerator,ArrayDiff.ArrayNonlinearFunction}},
     ::Type{<:VectorSet},
 )
     return true
@@ -97,14 +115,18 @@ function MOI.add_constraint(
     f::F,
     s::S,
 ) where {
-    F<:Union{ScalarFunction,GenOpt.FunctionGenerator},
+    F<:Union{
+        ScalarFunction,
+        GenOpt.FunctionGenerator,
+        ArrayDiff.ArrayNonlinearFunction,
+    },
     S<:Union{ScalarSet,VectorSet},
 }
     if !MOI.supports_constraint(m, F, S)
         throw(MOI.UnsupportedConstraint{F,S}())
     elseif MOI.output_dimension(f) != MOI.dimension(s)
         throw(
-            DimensionMismatch("generator and constraint set dimensions differ"),
+            DimensionMismatch("function and constraint set dimensions differ"),
         )
     end
     rows = (m.nrows+1):(m.nrows+MOI.dimension(s))

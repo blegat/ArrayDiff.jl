@@ -408,7 +408,7 @@ end
     @test b.lower == [-Inf, -3.0]
     @test b.upper == [4.0, 3.0]
     e = MOI.Nonlinear.Evaluator(m, mode, [x, y])
-    @test MOI.features_available(e) == [:Grad, :Jac]
+    @test MOI.features_available(e) == [:Grad, :JacVec, :Jac]
     @test_throws ArgumentError MOI.initialize(e, [:Hess])
     MOI.initialize(e, [:Jac])
     g = zeros(2)

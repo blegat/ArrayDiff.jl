@@ -59,15 +59,19 @@ Mode() = Mode{Vector{Float64}}()
                            coloring_algorithm = GreedyColoringAlgorithm())
 
 Use a DifferentiationInterface AD backend to evaluate GenOpt constraint groups
-and lazy sums. Load DifferentiationInterface and the chosen AD package, then
-set `MOI.AutomaticDifferentiationBackend()` before adding model data.
+and lazy sums, as well as ArrayDiff array expressions. Array operations receive
+whole Julia arrays. The selected AD engine determines which element types and
+derivative rules an operator must support. Array expressions support objective
+gradients and forward and transpose Jacobian products. Load
+DifferentiationInterface and the chosen AD package, then set
+`MOI.AutomaticDifferentiationBackend()` before adding model data.
 Set `hessian_backend = nothing` for first-order optimization.
 With `AutoForwardDiff()`, each constraint template shares local derivative
 directions across its instances. ArrayDiff assembles literal affine partials
 directly and sends the remaining local inputs through ForwardDiff.
 
-The two-backend form colors the Jacobian
-of each constraint family in both directions and uses the one with fewer
+The two-backend form colors the Jacobian of each GenOpt constraint family
+in both directions and uses the one with fewer
 colors, choosing forward mode on ties. The default coloring algorithm is
 `SparseMatrixColorings.GreedyColoringAlgorithm()`. Objective derivatives
 and Hessians use the same local templates as the one-backend form.

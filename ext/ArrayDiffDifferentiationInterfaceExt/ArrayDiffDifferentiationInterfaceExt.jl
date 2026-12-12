@@ -21,6 +21,7 @@ end
 include("colored_jacobian.jl")
 include("model.jl")
 include("kernels.jl")
+include("arrays.jl")
 include("evaluator.jl")
 include("shared_jacobian.jl")
 
