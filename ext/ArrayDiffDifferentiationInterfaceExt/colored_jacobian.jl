@@ -17,6 +17,7 @@ function ArrayDiff.DifferentiationBackend(
     forward::DI.AbstractADType,
     reverse::DI.AbstractADType;
     hessian_backend = forward,
+    array_jacobian_backend = forward,
     coloring_algorithm = SMC.GreedyColoringAlgorithm(),
 )
     if !Bool(DI.pushforward_performance(forward)) ||
@@ -35,7 +36,12 @@ function ArrayDiff.DifferentiationBackend(
         )
     end
     strategy = ColoringStrategy(forward, reverse, coloring_algorithm)
-    return ArrayDiff.DifferentiationBackend(forward, hessian_backend, strategy)
+    return ArrayDiff.DifferentiationBackend(
+        forward,
+        hessian_backend,
+        strategy,
+        array_jacobian_backend,
+    )
 end
 
 # Index local variables directly in the family's active input vector.

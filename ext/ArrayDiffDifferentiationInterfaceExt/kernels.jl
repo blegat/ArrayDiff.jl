@@ -75,7 +75,7 @@ function _index_value(f::MOI.ScalarNonlinearFunction, data)
 end
 
 function _operator(head)
-    if !(head in OPERATORS)
+    if !(head in ArrayDiff._SCALAR_OPERATORS)
         throw(MOI.UnsupportedNonlinearOperator(head))
     elseif head == :ifelse
         return (c, a, b) -> ifelse(Bool(c), a, b)

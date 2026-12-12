@@ -70,22 +70,17 @@ function MOI.set(
     return
 end
 
-const OPERATORS = filter(
-    op -> isdefined(MOI.Nonlinear, op),
-    union(
-        MOI.Nonlinear.DEFAULT_UNIVARIATE_OPERATORS,
-        MOI.Nonlinear.DEFAULT_MULTIVARIATE_OPERATORS,
-        [:<, :<=, :(==), :>=, :>],
-    ),
-)
 function MOI.get(m::Model, ::MOI.ListOfSupportedNonlinearOperators)
     return union(
-        OPERATORS,
+        ArrayDiff._SCALAR_OPERATORS,
         ArrayDiff.DEFAULT_MULTIVARIATE_OPERATORS,
         first.(keys(m.operators)),
     )
 end
 MOI.supports(::Model, ::ArrayDiff.UserDefinedArrayOperator) = true
+function MOI.get(m::Model, attr::ArrayDiff.UserDefinedArrayOperator)
+    return get(m.operators, (attr.name, attr.arity), nothing)
+end
 function MOI.set(
     m::Model,
     attr::ArrayDiff.UserDefinedArrayOperator,

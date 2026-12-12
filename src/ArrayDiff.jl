@@ -54,16 +54,36 @@ end
 Mode() = Mode{Vector{Float64}}()
 
 """
-    DifferentiationBackend(ad; hessian_backend = ad)
+    DifferentiationBackend(ad; hessian_backend = dense_ad(ad),
+                           array_jacobian_backend = ad)
     DifferentiationBackend(forward, reverse; hessian_backend = forward,
-                           coloring_algorithm = GreedyColoringAlgorithm())
+                           coloring_algorithm = GreedyColoringAlgorithm(),
+                           array_jacobian_backend = forward)
 
 Use a DifferentiationInterface AD backend to evaluate GenOpt constraint groups
 and lazy sums, as well as ArrayDiff array expressions. Array operations receive
 whole Julia arrays. The selected AD engine determines which element types and
 derivative rules an operator must support. Array expressions support objective
-gradients and forward and transpose Jacobian products. Load
-DifferentiationInterface and the chosen AD package, then set
+gradients, coordinate Jacobians, and forward and transpose Jacobian products.
+A dense array Jacobian includes all distinct inputs of that expression.
+Supply an `AutoSparse` with a global structural sparsity detector as
+`array_jacobian_backend` to color and return just the structural entries.
+The pattern must hold at every solver iterate. A detector supplied with a known
+pattern uses the block's local columns in first-occurrence order. For example,
+
+```julia
+import DifferentiationInterface as DI
+import ForwardDiff, SparseConnectivityTracer, SparseMatrixColorings
+
+ad = DI.AutoForwardDiff()
+jac = DI.AutoSparse(ad;
+    sparsity_detector = SparseConnectivityTracer.TracerSparsityDetector(),
+    coloring_algorithm = SparseMatrixColorings.GreedyColoringAlgorithm(),
+)
+mode = ArrayDiff.DifferentiationBackend(ad; array_jacobian_backend = jac)
+```
+
+Load DifferentiationInterface and the chosen AD package, then set
 `MOI.AutomaticDifferentiationBackend()` before adding model data.
 Set `hessian_backend = nothing` for first-order optimization.
 With `AutoForwardDiff()`, each constraint template shares local derivative
@@ -76,11 +96,12 @@ colors, choosing forward mode on ties. The default coloring algorithm is
 `SparseMatrixColorings.GreedyColoringAlgorithm()`. Objective derivatives
 and Hessians use the same local templates as the one-backend form.
 """
-struct DifferentiationBackend{G,H,J} <:
+struct DifferentiationBackend{G,H,J,A} <:
        MOI.Nonlinear.AbstractAutomaticDifferentiation
     gradient::G
     hessian::H
     jacobian::J
+    array_jacobian::A
 end
 
 # Override basic math functions to return NaN instead of throwing errors.
