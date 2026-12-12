@@ -47,6 +47,7 @@ function _pushforward!(
         typeof(vcat),
         typeof(sum),
         typeof(_sum_dims_op),
+        typeof(transpose),
     },
     f,
     k,

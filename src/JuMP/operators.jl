@@ -119,6 +119,18 @@ function Base.broadcasted(
     return Base.broadcasted(^, x, y)
 end
 
+function Base.transpose(x::Union{AbstractJuMPVector,AbstractJuMPMatrix})
+    V = JuMP.variable_ref_type(x)
+    return GenericMatrixExpr{V}(
+        :transpose,
+        Any[x],
+        infer_sizes(transpose, size(x)),
+        false,
+    )
+end
+
+Base.adjoint(x::Union{AbstractJuMPVector,AbstractJuMPMatrix}) = transpose(x)
+
 function Base.sum(x::AbstractJuMPArray; dims = Colon())
     V = JuMP.variable_ref_type(x)
     if dims === Colon()

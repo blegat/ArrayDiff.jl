@@ -521,6 +521,35 @@ function _reverse!(::typeof(sum), f, k, children::AbstractVector)
     return
 end
 
+function _copy_transpose!(dest, src)
+    LinearAlgebra.transpose!(dest, src)
+    return
+end
+
+function _forward!(
+    ::typeof(transpose),
+    f,
+    k,
+    children::AbstractVector,
+    storage = f.forward_storage,
+)
+    ix = only(children)
+    if storage === f.forward_storage
+        _copy_transpose!(f.primals[k], f.primals[ix])
+    elseif !_is_object(f, ix)
+        _copy_transpose!(f.adjoints[k], f.adjoints[ix])
+    end
+    return
+end
+
+function _reverse!(::typeof(transpose), f, k, children::AbstractVector)
+    ix = only(children)
+    if !_is_object(f, ix)
+        _copy_transpose!(f.adjoints[ix], f.adjoints[k])
+    end
+    return
+end
+
 function _forward!(
     ::typeof(_sum_dims_op),
     f,
