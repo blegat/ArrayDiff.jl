@@ -53,6 +53,32 @@ end
 
 Mode() = Mode{Vector{Float64}}()
 
+"""
+    DifferentiationBackend(ad; hessian_backend = ad)
+    DifferentiationBackend(forward, reverse; hessian_backend = forward,
+                           coloring_algorithm = GreedyColoringAlgorithm())
+
+Use a DifferentiationInterface AD backend to evaluate GenOpt constraint groups
+and lazy sums. Load DifferentiationInterface and the chosen AD package, then
+set `MOI.AutomaticDifferentiationBackend()` before adding model data.
+Set `hessian_backend = nothing` for first-order optimization.
+With `AutoForwardDiff()`, each constraint template shares local derivative
+directions across its instances. ArrayDiff assembles literal affine partials
+directly and sends the remaining local inputs through ForwardDiff.
+
+The two-backend form colors the Jacobian
+of each constraint family in both directions and uses the one with fewer
+colors, choosing forward mode on ties. The default coloring algorithm is
+`SparseMatrixColorings.GreedyColoringAlgorithm()`. Objective derivatives
+and Hessians use the same local templates as the one-backend form.
+"""
+struct DifferentiationBackend{G,H,J} <:
+       MOI.Nonlinear.AbstractAutomaticDifferentiation
+    gradient::G
+    hessian::H
+    jacobian::J
+end
+
 # Override basic math functions to return NaN instead of throwing errors.
 # This is what NLP solvers expect, and sometimes the results aren't needed
 # anyway, because the code may compute derivatives wrt constants.

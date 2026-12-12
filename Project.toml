@@ -19,14 +19,19 @@ SparseMatrixColorings = "0a514795-09f3-496d-8182-132a7b665d35"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 
 [weakdeps]
+ADTypes = "47edcb42-4c32-4615-8424-f2b9edc5f35b"
+DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
 MathOptAI = "e52c2cb8-508e-4e12-9dd2-9c4755b60e73"
 ONNX = "d0dd6a25-fac6-55c0-abf7-829e0c774d20"
 
 [extensions]
+ArrayDiffDifferentiationInterfaceExt = ["ADTypes", "DifferentiationInterface"]
 ArrayDiffMathOptAIExt = "MathOptAI"
 ArrayDiffONNXExt = "ONNX"
 
 [compat]
+ADTypes = "1"
+DifferentiationInterface = "0.7"
 Calculus = "0.5.2"
 ChainRulesCore = "1"
 ForwardDiff = "1"
